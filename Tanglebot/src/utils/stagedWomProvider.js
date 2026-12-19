@@ -20,8 +20,15 @@ function createReadOnlyWomProvider({fetchFn=fetch,groupIds=[],competitionIds=[],
   const starts=[];
   let blockedUntil=0;
   async function get(path) {
-    const t=now();while(starts.length&&starts[0]<=t-60000)starts.shift();
-    if(t<blockedUntil||starts.length>=10)return {status:429,seconds:Math.ceil(Math.max(blockedUntil,starts[0]+60000||t+60000)-t)/1000};
+    const t=now();while(starts.length&&starts[0]<=t-86400000)starts.shift();
+    // Conservative process-local caps under the documented anonymous limits.
+    // Do not share a production API key or assume a restart resets provider limits.
+    let waitUntil=blockedUntil;
+    for(const [window,limit] of [[60000,10],[3600000,450],[86400000,2500]]){
+      const recent=starts.filter(start=>start>t-window);
+      if(recent.length>=limit)waitUntil=Math.max(waitUntil,recent[recent.length-limit]+window);
+    }
+    if(t<waitUntil)return {status:429,seconds:Math.ceil((waitUntil-t)/1000)};
     starts.push(t);
     try {
       const response=await fetchFn('https://api.wiseoldman.net/v2'+path,{method:'GET',redirect:'error',headers:{Accept:'application/json'},signal:AbortSignal.timeout(10000)});
@@ -46,7 +53,7 @@ function createReadOnlyWomProvider({fetchFn=fetch,groupIds=[],competitionIds=[],
     async membership(group){
       if(!groups.has(String(group)))throw Error('Group not allowlisted');
       const r=await get('/groups/'+group);
-      if(r.status!==200||id(r.data?.id)!==String(group)||!Array.isArray(r.data.memberships))return {complete:false,members:[]};
+      if(r.status!==200||id(r.data?.id)!==String(group)||!Array.isArray(r.data.memberships)||r.data.memberCount!==r.data.memberships.length)return {complete:false,members:[]};
       const members=r.data.memberships.map(m=>({womId:id(m.playerId),rsn:m.player?.displayName,playerId:id(m.player?.id)}));
       // Fail closed on malformed, duplicated, or mismatched identities.
       if(members.some(m=>!m.womId||m.womId!==m.playerId||!rsn(m.rsn))||new Set(members.map(m=>m.womId)).size!==members.length)return {complete:false,members:[]};
@@ -58,15 +65,28 @@ function createReadOnlyWomProvider({fetchFn=fetch,groupIds=[],competitionIds=[],
       if(r.status!==200||id(r.data?.id)!==String(comp)||!Array.isArray(r.data.participations)||
         Date.parse(r.data.endsAt)!==Date.parse(expectedEnd)||Date.parse(expectedEnd)>now())return {complete:false,results:[]};
       const parts=r.data.participations;
-      // A successful HTTP response alone is not final results. Every participant
-      // must have a finite integer result and evidence of an update after end.
-      if(parts.some(p=>!id(p.player?.id)||!Number.isSafeInteger(p.progress?.gained)||
-       !Number.isFinite(Date.parse(p.updatedAt))||
-       Date.parse(p.updatedAt)<Date.parse(expectedEnd)))return {complete:false,results:[]};
-      if(new Set(parts.map(p=>id(p.player.id))).size!==parts.length)return {complete:false,results:[]};
-      const rows=parts.map(p=>({player_id:Number(id(p.player.id)),gained:p.progress.gained})).sort((a,b)=>b.gained-a.gained);
-      if(rows.some(p=>!Number.isSafeInteger(p.player_id)))return {complete:false,results:[]};
-      return {complete:true,results:rows.map(p=>({...p,rank:1+rows.filter(q=>q.gained>p.gained).length}))};
+      const metric=r.data.metrics;
+      // Only single-metric individual competitions can use the current integer
+      // result contract. Weighted/multi-metric and team standings need review.
+      if(r.data.type!=='classic'||!Array.isArray(metric)||metric.length!==1||
+        typeof metric[0]?.metric!=='string'||metric[0].weight!==1||
+        r.data.participantCount!==parts.length||parts.length===0||
+        !Number.isFinite(Date.parse(expectedEnd)))return {complete:false,results:[]};
+      const rows=[];
+      for(const p of parts){
+        const playerId=id(p.player?.id), delta=p.deltas;
+        if(!playerId||id(p.playerId)!==playerId||id(p.competitionId)!==String(comp)||
+          !rsn(p.player?.displayName)||!Array.isArray(delta)||delta.length!==1||
+          delta[0]?.metric!==metric[0].metric||!Number.isSafeInteger(delta[0]?.values?.gained)||
+          !Number.isFinite(Date.parse(p.updatedAt))||Date.parse(p.updatedAt)<Date.parse(expectedEnd))
+          return {complete:false,results:[]};
+        rows.push({player_id:Number(playerId),gained:delta[0].values.gained,rsn:p.player.displayName});
+      }
+      if(rows.some(p=>!Number.isSafeInteger(p.player_id))||new Set(rows.map(p=>p.player_id)).size!==rows.length)
+        return {complete:false,results:[]};
+      rows.sort((a,b)=>b.gained-a.gained||a.player_id-b.player_id);
+      let rank=1;
+      return {complete:true,results:rows.map((p,i)=>{if(i&&p.gained!==rows[i-1].gained)rank=i+1;return {...p,rank};})};
     },
   };
 }

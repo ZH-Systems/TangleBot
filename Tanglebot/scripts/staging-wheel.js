@@ -15,7 +15,7 @@ async function main() {
       c.http?.port !== 55891) throw Error('Only explicitly configured disposable local PostgreSQL is supported');
   const db = new PgClient({host:c.db.host,port:c.db.port,database:c.db.database,user:c.db.user,password:c.db.password,ssl:false,connectionTimeoutMillis:3000,query_timeout:10000});
   await db.connect();
-  let server, runtimeServer, client, stopping = false, timer, runtimeTimer, workers, runtime;
+  let server, runtimeServer, client, stopping = false, timer, runtimeTimer, workers, runtime, publication;
   const cleanup = async () => {
     stopping = true; clearTimeout(timer); clearTimeout(runtimeTimer);
     if (client) client.destroy();
@@ -80,6 +80,10 @@ async function main() {
           if(c.discord.applicationId!==undefined)nicknameSubjects=c.runtime.personas.filter(p=>p.actor.guildId===c.discord.guildId&&p.actor.userId===null&&userIds.includes(p.actor.discordId)).map(p=>({clanId:p.actor.clanId,discordId:p.actor.discordId}));
         }
       }
+      if (runtime && c.runtime.publication?.enabled===true) {
+        const {createPublicationWorker,createPublicationTransport}=require('../src/utils/stagedPublication');
+        publication=createPublicationWorker({db,clanIds:c.runtime.clanIds,transport:createPublicationTransport(client,{guildId:c.discord.guildId,channelIds:c.discord.channelIds})});
+      }
       const transport = createIsolatedDiscordWheelTransport(client,{guildId:c.discord.guildId,channelIds:c.discord.channelIds});
       async function tick() {
         if (stopping) return;
@@ -94,7 +98,7 @@ async function main() {
       workers=createOperationalWorkers({db,wom,clanIds:c.runtime.clanIds,roleTransport,roleMode:roleTransport?'isolated-test-guild':'fixture',nicknameSubjects});
       async function runtimeTick(){
         if(stopping)return;
-        try{await workers.tick();}catch{console.error('Staged operational tick blocked.');}
+        try{await workers.tick();if(publication)console.log('Staging publications:',await publication.tick());}catch{console.error('Staged operational tick blocked.');}
         finally{if(!stopping)runtimeTimer=setTimeout(runtimeTick,60000);}
       }
       if(c.runtime.workers===true)void runtimeTick();
