@@ -15,21 +15,18 @@ function checkPlan(plan, claimId) {
       ![plan.start_step, plan.landing_step, plan.connector_step, plan.final_step].every(n => Number.isSafeInteger(n) && n > 0 && n <= 10000) ||
       plan.final_step !== Math.max(plan.start_step, plan.connector_step) ||
       plan.landing_step < plan.start_step || plan.landing_step > plan.start_step + plan.distance ||
-      typeof plan.team !== 'string' || typeof plan.task !== 'string' || typeof plan.automatic !== 'boolean') {
+      typeof plan.team !== 'string' || typeof plan.task !== 'string' || !plan.task.trim() ||
+      typeof plan.final_task !== 'string' || !plan.final_task.trim() || typeof plan.automatic !== 'boolean') {
     throw new Error('Invalid immutable wheel result');
   }
 }
 const clip = text => text.replace(/[\r\n]/g, ' ').slice(0, 160);
 function resultText(plan) {
   return [
-    `Team: ${clip(plan.team)}`,
     `Completed: ${clip(plan.task)}`,
     `Wheel result: ${plan.distance}`,
-    `Start: ${plan.start_step} | Landing: ${plan.landing_step} | Final: ${plan.final_step}`,
-    plan.connector_step === plan.landing_step ? '' : `Connector target: ${plan.connector_step}`,
-    plan.automatic ? 'Automatic spin' : 'Manual spin',
-    `Reference: ${plan.claim_id}`,
-  ].filter(Boolean).join('\n');
+    `Landed on: ${clip(plan.final_task)}`,
+  ].join('\n');
 }
 async function renderCommittedWheel(plan) {
   const { createSpinGif, GIF_TOTAL_MS } = require('../commands/spinwheel');
@@ -55,7 +52,7 @@ async function runEventWheelDelivery({ claimId, store, transport, render = rende
     if (await store.currentAnimation(claimId, plan.lease_token) !== true) throw new Error('Animation lease expired');
     attemptedSend = true;
     responseId = await transport.send(plan.guild_id, plan.channel_id, {
-      content: `Wheel spin: ${clip(plan.team)}\nReference: ${plan.claim_id}`,
+      content: `Completed: ${clip(plan.task)}\nSpinning the wheel…`,
       files: [{ attachment: rendered.bytes, name: 'wheel.gif' }],
       allowedMentions: { parse: [] },
     });
@@ -116,7 +113,21 @@ function createStagingWheelStore(db) {
     async currentAnimation(id, lease) {
       return call("SELECT EXISTS(SELECT 1 FROM clan_internal.event_wheel_animation_jobs WHERE claim_id=$1::uuid AND lease_token=$2::uuid AND state='rendering' AND lease_until>clock_timestamp()) AS value", [id,lease]);
     },
-    async claimAnimation(id) { return call('SELECT clan_internal.stage_claim_wheel_animation($1::uuid) AS value', [id]); },
+    async claimAnimation(id) {
+      // Resolve the actual committed final tile, not the pre-connector landing
+      // step or the team's potentially newer position. Preserve an empty claim.
+      return call(`
+        WITH claimed AS MATERIALIZED (
+          SELECT clan_internal.stage_claim_wheel_animation($1::uuid) AS value
+        )
+        SELECT CASE WHEN c.value IS NULL THEN NULL ELSE
+          c.value || jsonb_build_object('final_task', (
+            SELECT b.title FROM public.board_tiles b
+            JOIN clan_internal.event_wheel_entitlements x ON x.event_id=b.event_id
+            WHERE x.claim_id=$1::uuid AND b.id=(c.value->>'final_tile_id')::uuid
+          ))
+        END AS value FROM claimed c`, [id]);
+    },
     async finishAnimation(id, lease, outcome, message) { return call('SELECT clan_internal.stage_finish_wheel_animation($1::uuid,$2::uuid,$3::text,$4::text) AS value', [id, lease, outcome, message]); },
     async due(limit = 20) {
       await guard();

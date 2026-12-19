@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 const require = createRequire(import.meta.url);
-const { checkPlan, runEventWheelDelivery, createIsolatedDiscordWheelTransport, createStagingWheelStore, runStagingWheelTick } = require('../src/utils/eventWheelDelivery');
+const { checkPlan, resultText, runEventWheelDelivery, createIsolatedDiscordWheelTransport, createStagingWheelStore, runStagingWheelTick } = require('../src/utils/eventWheelDelivery');
 const claim = '10000000-0000-4000-8000-000000000001';
 const token = '10000000-0000-4000-8000-000000000002';
 const guild = '123456789012346000';
@@ -10,7 +10,7 @@ const channel = '123456789012346010';
 const message = '123456789012346011';
 const plan = { claim_id: claim, lease_token: token, guild_id: guild, channel_id: channel,
   slices: [1,2,2,6], slice_index: 3, distance: 2, start_step: 1, landing_step: 3, connector_step: 4, final_step: 4,
-  team: 'Team @everyone', task: 'Task', automatic: true };
+  team: 'Team @everyone', task: 'Complete Vorkath', final_task: 'Defeat Zulrah', automatic: true };
 function fixture({ candidate = plan, fail = null } = {}) {
   const calls = [];
   const store = {
@@ -34,11 +34,13 @@ test('render exactly committed duplicate slice, send once and reveal on same mes
   assert.deepEqual(f.calls[2], ['render',3]);
   assert.deepEqual(f.calls[3][3].allowedMentions, { parse: [] });
   assert.equal(f.calls[4][3],message);
-  assert.match(f.calls[4][4].content,/Wheel result: 2/);
+  assert.equal(f.calls[3][3].content, 'Completed: Complete Vorkath\nSpinning the wheel…');
+  assert.equal(f.calls[4][4].content, 'Completed: Complete Vorkath\nWheel result: 2\nLanded on: Defeat Zulrah');
+  assert.deepEqual(f.calls[4][4].allowedMentions, { parse: [] });
   assert.deepEqual(f.calls.at(-1), ['finish',claim,token,'delivered',message]);
 });
 test('invalid result, disallowed route and failed render never send', async () => {
-  for (const f of [fixture({ candidate: {...plan,distance: 6} }), fixture({fail:'route'}), fixture({fail:'render'})]) {
+  for (const f of [fixture({ candidate: {...plan,distance: 6} }), fixture({candidate: {...plan,final_task:null}}), fixture({candidate:{...plan,final_task:'  '}}), fixture({fail:'route'}), fixture({fail:'render'})]) {
     assert.equal(await runEventWheelDelivery({claimId: claim,...f}),'no_send');
     assert.ok(!f.calls.some(c=>c[0]==='send'));
   }
@@ -85,4 +87,25 @@ test('tick executes due spins then queued delivery without rerolling animation',
   f.store.animations=async()=>[claim];
   assert.deepEqual(await runStagingWheelTick(f),{spins:1,blocked:0,deliveries:1,deliveryReview:0,noSend:0,deliveryErrors:0});
   assert.equal(f.calls.filter(c=>c[0]==='spin').length,1);
+});
+
+test('manual and automatic results use the same player-facing tile names', () => {
+  const expected = 'Completed: Complete Vorkath\nWheel result: 2\nLanded on: Defeat Zulrah';
+  assert.equal(resultText(plan), expected);
+  assert.equal(resultText({...plan, automatic:false}), expected);
+});
+test('animation claim resolves final tile by committed identity within its event', async () => {
+  const calls = [];
+  const store = createStagingWheelStore({query:async(sql,params)=>{
+    calls.push([sql,params]);
+    return {rows:[sql.includes('AS allowed')?{allowed:true}:{value:plan}]};
+  }});
+  assert.equal(await store.claimAnimation(claim),plan);
+  assert.deepEqual(calls[1][1],[claim]);
+  assert.match(calls[1][0],/stage_claim_wheel_animation/);
+  assert.match(calls[1][0],/final_tile_id/);
+  assert.match(calls[1][0],/x.event_id=b.event_id/);
+  assert.match(calls[1][0],/WHEN c.value IS NULL THEN NULL/);
+  const empty = createStagingWheelStore({query:async(sql)=>({rows:[sql.includes('AS allowed')?{allowed:true}:{value:null}]})});
+  assert.equal(await empty.claimAnimation(claim),null);
 });
