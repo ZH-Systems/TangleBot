@@ -11,9 +11,15 @@ function createStagedDiscordRoleTransport(client,{guildId,userIds,roleIds,confir
   function safe(r){return r.editable===true&&r.managed===false&&typeof r.permissions?.toArray==='function'&&r.permissions.toArray().every(x=>ordinary.has(x));}
   return {
     isolatedTestGuild:true,
-    async getMember(g,u){const m=await member(g,u);return {guildId:g,userId:u,manageable:m.manageable,roleIds:[...m.roles.cache.keys()]};},
+    async getMember(g,u){const m=await member(g,u);return {guildId:g,userId:u,manageable:m.manageable,nickname:m.nickname??null,roleIds:[...m.roles.cache.keys()]};},
     async getRole(g,r){const v=await role(g,r);return {id:r,guildId:g,editable:v.editable,integrationManaged:v.managed,safeOrdinaryAccess:safe(v),privileged:!safe(v)};},
     async addRole(g,u,r){const m=await member(g,u);if(!m.manageable||!safe(await role(g,r)))throw Error('Role/member changed');await m.roles.add(r,'Isolated staging registration');},
+    async setNickname(g,u,name,registered,unregistered,guest){
+      if(typeof name!=='string'||!/^[A-Za-z0-9 _-]{1,12}$/.test(name)||!name.trim()||new Set([registered,unregistered,guest]).size!==3||![registered,unregistered,guest].every(r=>roles.has(r)))throw Error('Unsafe nickname scope');
+      const m=await member(g,u);
+      if(!m.manageable||!m.roles.cache.has(registered)||m.roles.cache.has(unregistered)||m.roles.cache.has(guest)||!safe(await role(g,registered)))throw Error('Nickname eligibility changed');
+      if(m.nickname!==name)await m.setNickname(name,'Isolated staging verified RSN');
+    },
     async removeRole(g,u,r){const m=await member(g,u);if(!m.manageable||!safe(await role(g,r)))throw Error('Role/member changed');await m.roles.remove(r,'Isolated staging registration');},
   };
 }

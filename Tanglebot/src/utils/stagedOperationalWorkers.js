@@ -1,8 +1,9 @@
 'use strict';
 const {randomUUID}=require('node:crypto');
 const {runStagedRoleDelivery}=require('./stagedRoleDelivery');
+const {runStagedNicknameDelivery}=require('./stagedNicknameDelivery');
 const UUID=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-function createOperationalWorkers({db,wom,clanIds,roleTransport=null,roleMode='fixture'}){
+function createOperationalWorkers({db,wom,clanIds,roleTransport=null,roleMode='fixture',nicknameSubjects=[]}){
   if(!db?.query||!wom?.membership||!wom?.competition||!Array.isArray(clanIds)||!clanIds.length||!clanIds.every(x=>UUID.test(x)))throw Error('Explicit staging worker scope required');
   const query=(sql,params=[])=>db.query(sql,params);
   const call=async(sql,params)=>(await query(sql,params)).rows[0]?.value??null;
@@ -50,11 +51,31 @@ function createOperationalWorkers({db,wom,clanIds,roleTransport=null,roleMode='f
     let attempted=0;for(const row of rows){try{await runStagedRoleDelivery({mode:roleMode,jobId:row.id,store:roleStore,transport:roleTransport});attempted++;}catch{/* lease reconciliation owns uncertainty */}}
     return {attempted};
   }
+  async function deliverNicknames(){
+    await guard();
+    if(!roleTransport||!nicknameSubjects.length)return {attempted:0};
+    const store={
+      plan:s=>call('SELECT clan_internal.stage_nickname_delivery_plan($1::uuid,$2::uuid,$3::text) AS value',[s.clanId,s.memberId,s.discordId]),
+      begin:(op,s,p,prev)=>call('SELECT clan_internal.stage_begin_nickname_delivery($1::uuid,$2::uuid,$3::uuid,$4::text,$5::jsonb,$6::text) AS value',[op,s.clanId,s.memberId,s.discordId,JSON.stringify(p),prev]),
+      finish:(op,o,obs)=>call('SELECT clan_internal.stage_finish_nickname_delivery($1::uuid,$2::text,$3::text) AS value',[op,o,obs])
+    };
+    let attempted=0;
+    for(const s of nicknameSubjects){
+      if(!clanIds.includes(s.clanId))continue;
+      try{
+        const rows=(await query("SELECT id FROM public.clan_members WHERE discord_user_id=$1::text AND status='active'",[s.discordId])).rows;
+        if(rows.length!==1)continue;
+        const state=await runStagedNicknameDelivery({store,transport:roleTransport,subject:{...s,memberId:rows[0].id}});
+        if(state==='observed'||state==='unknown')attempted++;
+      }catch{/* No unverified mutation; incomplete evidence remains for review. */}
+    }
+    return {attempted};
+  }
   let running=false;
-  return{pollClan:clan=>{if(!clanIds.includes(clan))throw Error('Clan outside scope');return pollClan(clan);},finalCompetitions,deliverRoles,
+  return{pollClan:clan=>{if(!clanIds.includes(clan))throw Error('Clan outside scope');return pollClan(clan);},finalCompetitions,deliverRoles,deliverNicknames,
     async tick(){if(running)return {state:'already_running'};running=true;try{
       const membership=[];for(const clan of clanIds){try{membership.push(await pollClan(clan));}catch{membership.push('review');}}
-      return {membership,competitions:await finalCompetitions(),roles:await deliverRoles()};
+      return {membership,competitions:await finalCompetitions(),roles:await deliverRoles(),nicknames:await deliverNicknames()};
     }finally{running=false;}}};
 }
 module.exports={createOperationalWorkers};

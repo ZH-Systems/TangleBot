@@ -48,6 +48,18 @@ function createStagedRegistrationHandler({runtime,guildId,actors,logger=console}
   if(!runtime?.invoke||!snowflake(guildId)||!Array.isArray(actors))throw Error('Explicit staging registration scope required');
   const allowed=new Map(actors.filter(a=>a.guildId===guildId).map(a=>[a.discordId,Object.freeze({...a})]));
   return async interaction=>{
+    if(interaction.isStringSelectMenu?.()&&typeof interaction.customId==='string'&&/^staging-nickname:[0-9]+$/.test(interaction.customId)){
+      if(interaction.guildId!==guildId||!snowflake(interaction.id)||!allowed.has(interaction.user?.id))return false;
+      const a=allowed.get(interaction.user.id),expected=Number(interaction.customId.split(':')[1]);
+      await interaction.deferReply({flags:64});
+      let content;
+      try{
+        await runtime.invoke(a,'nickname.select',{operationId:operationId(interaction.id,'nickname'),accountId:interaction.values[0],expected});
+        content='Nickname preference saved. Discord delivery will follow after the worker verifies your registration and role.';
+      }catch(error){content=failureReason(error);}
+      await interaction.editReply({content,allowedMentions:{parse:[]}});
+      return true;
+    }
     if(!interaction.isChatInputCommand?.()||interaction.commandName!==command.name)return false;
     if(interaction.guildId!==guildId||!snowflake(interaction.id)||!allowed.has(interaction.user?.id))return false;
     const actor=allowed.get(interaction.user.id),s=interaction.options.getSubcommand(),get=n=>interaction.options.getString(n);
@@ -65,18 +77,20 @@ function createStagedRegistrationHandler({runtime,guildId,actors,logger=console}
       default:return false;
     }
     await interaction.deferReply({flags:64});
-    let content;
+    let content,components=[];
     try{
       const r=await runtime.invoke(actor,action,input);
       content=action==='registration.status'||action==='registration.intake'?statusText(r):
-        action==='nickname.options'?JSON.stringify(r,null,2).slice(0,1900):
+        action==='nickname.options'?(r.options.length?'**Choose your Discord nickname**\nSelect one of your verified RuneScape accounts below. The primary RSN is the default.':'No verified nickname options available.'):
+        action==='nickname.select'?'Nickname preference saved. Discord delivery will follow after verification.':
         'Staging operation: '+(typeof r==='string'?r:JSON.stringify(r))+'\nUse /staging-register status to refresh.';
+      if(action==='nickname.options'&&r.options.length)components=[{type:1,components:[{type:3,custom_id:'staging-nickname:'+r.version,placeholder:'Choose a verified RSN',min_values:1,max_values:1,options:r.options.slice(0,25).map(o=>({label:o.rsn,value:o.account_id,description:o.is_primary?'Primary RSN':'Alternate RSN'}))}]}];
     }catch(error){
       content=failureReason(error);
       const code=typeof error?.code==='string'&&/^[0-9A-Z]{5}$/.test(error.code)?error.code:'local';
       logger.warn('[Staging registration]',{action,code,reason:content});
     }
-    await interaction.editReply({content:content.slice(0,1950),allowedMentions:{parse:[]}});
+    await interaction.editReply({content:content.slice(0,1950),components,allowedMentions:{parse:[]}});
     return true;
   };
 }

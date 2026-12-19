@@ -90,3 +90,26 @@ test('Discord intake reports predefined validation errors without raw exceptions
  await h(i);assert.match(reply.content,/primary RSN/);assert.equal(logs[0][1].code,'22023');
  error.message='private secret from server';await h(i);assert.doesNotMatch(reply.content,/secret/);assert.doesNotMatch(JSON.stringify(logs),/secret/);
 });
+test('verified nickname options are rendered as an ephemeral select menu, not JSON',async()=>{
+ const calls=[];let reply;
+ const h=createStagedRegistrationHandler({runtime:{async invoke(...a){calls.push(a);return a[1]==='nickname.options'?{version:7,options:[{account_id:uuid,rsn:'Stage Main',is_primary:true}]}:'selection_saved';}},guildId:actor.guildId,actors:[actor]});
+ const base={guildId:actor.guildId,id:'123456789012346777',user:{id:actor.discordId},deferReply:async o=>assert.equal(o.flags,64),editReply:async r=>{reply=r;}};
+ await h({...base,isChatInputCommand:()=>true,commandName:'staging-register',options:{getSubcommand:()=> 'nicknames'}});
+ assert.match(reply.content,/Choose your Discord nickname/);assert.doesNotMatch(reply.content,/account_id/);
+ const menu=reply.components[0].components[0];assert.equal(menu.custom_id,'staging-nickname:7');assert.equal(menu.options[0].label,'Stage Main');
+ await h({...base,id:'123456789012346778',isStringSelectMenu:()=>true,customId:menu.custom_id,values:[uuid]});
+ assert.equal(calls[1][1],'nickname.select');assert.equal(calls[1][2].expected,7);assert.equal(calls[1][2].accountId,uuid);
+ assert.match(reply.content,/preference saved/);
+});
+test('nickname delivery observes, fences and audits only a verified registered subject',async()=>{
+ const {runStagedNicknameDelivery}=require('../src/utils/stagedNicknameDelivery');
+ const p={guild_id:actor.guildId,discord_user_id:actor.discordId,registered_role_id:'reg',unregistered_role_id:'unreg',guest_role_id:'guest',rsn:'Stage Main'};
+ let nick=null;let roles=['reg'];let desired=p;const receipts=[];let writes=0;
+ const store={plan:async()=>desired,begin:async(id,s,v,prev)=>{receipts.push(['intent',v.rsn,prev]);return true;},finish:async(id,o,v)=>receipts.push([o,v])};
+ const transport={isolatedTestGuild:true,getMember:async()=>({guildId:actor.guildId,userId:actor.discordId,manageable:true,roleIds:roles,nickname:nick}),setNickname:async(g,u,n)=>{writes++;nick=n;}};
+ assert.equal(await runStagedNicknameDelivery({store,transport,subject:actor}),'observed');assert.equal(writes,1);assert.deepEqual(receipts,[['intent','Stage Main',null],['observed','Stage Main']]);
+ assert.equal(await runStagedNicknameDelivery({store,transport,subject:actor}),'already_current');assert.equal(writes,1);
+ roles=['unreg'];nick=null;assert.equal(await runStagedNicknameDelivery({store,transport,subject:actor}),'blocked');assert.equal(writes,1);
+ roles=['reg'];store.begin=async()=>{desired={...p,rsn:'Stage Alt'};return true;};
+ assert.equal(await runStagedNicknameDelivery({store,transport,subject:actor}),'cancelled');assert.equal(writes,1);
+});

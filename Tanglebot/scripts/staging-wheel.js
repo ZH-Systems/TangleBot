@@ -28,7 +28,7 @@ async function main() {
     if (r.rows?.[0]?.allowed !== true) throw Error('Database staging guard rejected connection');
     const store = createStagingWheelStore(db);
     server = await listenStagingWheelHttp({store,actor:c.actor,token:c.http.token,origin:c.http.origin,eventIds:c.eventIds},c.http.port);
-    let wom, roleTransport;
+    let wom, roleTransport, nicknameSubjects=[];
     if (c.runtime?.enabled === true) {
       const {createStagedRuntime}=require('../src/utils/stagedRuntimeService');
       const {createFixtureWomProvider,createReadOnlyWomProvider}=require('../src/utils/stagedWomProvider');
@@ -77,6 +77,7 @@ async function main() {
           const userIds=c.runtime.roleDelivery.userIds??personaIds;
           if(!Array.isArray(userIds)||!userIds.length||!userIds.every(id=>personaIds.includes(id)))throw Error('Invalid role delivery subject allowlist');
           roleTransport=createStagedDiscordRoleTransport(client,{guildId:c.discord.guildId,userIds,roleIds:c.runtime.roleDelivery.roleIds,confirmIsolatedTestGuild:true});
+          if(c.discord.applicationId!==undefined)nicknameSubjects=c.runtime.personas.filter(p=>p.actor.guildId===c.discord.guildId&&p.actor.userId===null&&userIds.includes(p.actor.discordId)).map(p=>({clanId:p.actor.clanId,discordId:p.actor.discordId}));
         }
       }
       const transport = createIsolatedDiscordWheelTransport(client,{guildId:c.discord.guildId,channelIds:c.discord.channelIds});
@@ -90,7 +91,7 @@ async function main() {
     }
     if(runtime) {
       const {createOperationalWorkers}=require('../src/utils/stagedOperationalWorkers');
-      workers=createOperationalWorkers({db,wom,clanIds:c.runtime.clanIds,roleTransport,roleMode:roleTransport?'isolated-test-guild':'fixture'});
+      workers=createOperationalWorkers({db,wom,clanIds:c.runtime.clanIds,roleTransport,roleMode:roleTransport?'isolated-test-guild':'fixture',nicknameSubjects});
       async function runtimeTick(){
         if(stopping)return;
         try{await workers.tick();}catch{console.error('Staged operational tick blocked.');}
