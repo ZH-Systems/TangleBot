@@ -55,6 +55,9 @@ async function main() {
       });
       await client.login(c.discord.token);
       await ready;
+      if(c.discord.applicationId!==undefined && client.application?.id!==c.discord.applicationId)throw Error('Unexpected staging application');
+      if(c.discord.applicationId!==undefined && (client.guilds.cache.size!==1 || !client.guilds.cache.has(c.discord.guildId)))throw Error('Staging bot must belong only to the declared test guild');
+      const allowedChannel=i=>i.guildId===c.discord.guildId&&c.discord.channelIds.includes(i.channelId);
       const { command,createStagedWheelCommandHandler } = require('../src/utils/stagedWheelCommand');
       const handle = createStagedWheelCommandHandler({store,guildId:c.discord.guildId,eventIds:c.eventIds});
       if (c.discord.registerTestCommand === true) {
@@ -63,14 +66,17 @@ async function main() {
         await guild.commands.create(command);
         if(runtime) await guild.commands.create(require('../src/utils/stagedRegistrationCommand').command);
       }
-      client.on(Events.InteractionCreate, interaction=>{void handle(interaction).catch(()=>console.error('Staging command failed.'));});
+      client.on(Events.InteractionCreate, interaction=>{if(!allowedChannel(interaction))return;void handle(interaction).catch(()=>console.error('Staging command failed.'));});
       if(runtime) {
         const {createStagedRegistrationHandler}=require('../src/utils/stagedRegistrationCommand');
         const register=createStagedRegistrationHandler({runtime,guildId:c.discord.guildId,actors:c.runtime.personas.map(p=>p.actor)});
-        client.on(Events.InteractionCreate,i=>{void register(i).catch(()=>console.error('Staged registration blocked.'));});
+        client.on(Events.InteractionCreate,i=>{if(!allowedChannel(i))return;void register(i).catch(()=>console.error('Staged registration blocked.'));});
         if(c.runtime.roleDelivery?.enabled===true) {
           const {createStagedDiscordRoleTransport}=require('../src/utils/stagedDiscordRoleTransport');
-          roleTransport=createStagedDiscordRoleTransport(client,{guildId:c.discord.guildId,userIds:c.runtime.personas.filter(p=>p.actor.guildId===c.discord.guildId).map(p=>p.actor.discordId),roleIds:c.runtime.roleDelivery.roleIds,confirmIsolatedTestGuild:true});
+          const personaIds=c.runtime.personas.filter(p=>p.actor.guildId===c.discord.guildId).map(p=>p.actor.discordId);
+          const userIds=c.runtime.roleDelivery.userIds??personaIds;
+          if(!Array.isArray(userIds)||!userIds.length||!userIds.every(id=>personaIds.includes(id)))throw Error('Invalid role delivery subject allowlist');
+          roleTransport=createStagedDiscordRoleTransport(client,{guildId:c.discord.guildId,userIds,roleIds:c.runtime.roleDelivery.roleIds,confirmIsolatedTestGuild:true});
         }
       }
       const transport = createIsolatedDiscordWheelTransport(client,{guildId:c.discord.guildId,channelIds:c.discord.channelIds});
