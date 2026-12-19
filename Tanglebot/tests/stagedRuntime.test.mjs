@@ -71,3 +71,22 @@ test('membership worker completes only through fenced transaction after provider
  assert.equal(await workers.pollClan(actor.clanId),'partial');
  assert.equal(sqls.at(-1)[1].at(-1),false);assert.match(sqls.at(-1)[0],/stage_finish_membership_observation/);
 });
+
+test('Discord intake passes both exact RSNs with a deterministic valid operation UUID',async()=>{
+ const calls=[];let reply;
+ const h=createStagedRegistrationHandler({runtime:{async invoke(...a){calls.push(a);return {readiness:'draft',campaign:{requirements_text:'Synthetic',content_digest:'digest'},candidates:[]};}},guildId:actor.guildId,actors:[actor]});
+ const i={isChatInputCommand:()=>true,commandName:'staging-register',guildId:actor.guildId,id:'123456789012346777',user:{id:actor.discordId},options:{getSubcommand:()=> 'intake',getString:n=>({main:'Stage Main',alts:'Stage Alt'})[n]},deferReply:async()=>{},editReply:async r=>{reply=r;}};
+ assert.equal(await h(i),true);assert.equal(calls[0][1],'registration.intake');
+ assert.match(calls[0][2].operationId,/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/);
+ assert.equal(calls[0][2].main,'Stage Main');assert.deepEqual(calls[0][2].alternates,['Stage Alt']);
+ assert.match(reply.content,/Status: draft/);
+ await h(i);assert.equal(calls[0][2].operationId,calls[1][2].operationId);
+});
+test('Discord intake reports predefined validation errors without raw exceptions',async()=>{
+ const logs=[];let reply;
+ const error=Object.assign(Error('Invalid main'),{code:'22023'});
+ const h=createStagedRegistrationHandler({runtime:{async invoke(){throw error;}},guildId:actor.guildId,actors:[actor],logger:{warn:(...a)=>logs.push(a)}});
+ const i={isChatInputCommand:()=>true,commandName:'staging-register',guildId:actor.guildId,id:'123456789012346777',user:{id:actor.discordId},options:{getSubcommand:()=> 'intake',getString:()=> 'invalid'},deferReply:async()=>{},editReply:async r=>{reply=r;}};
+ await h(i);assert.match(reply.content,/primary RSN/);assert.equal(logs[0][1].code,'22023');
+ error.message='private secret from server';await h(i);assert.doesNotMatch(reply.content,/secret/);assert.doesNotMatch(JSON.stringify(logs),/secret/);
+});

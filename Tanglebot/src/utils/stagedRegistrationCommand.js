@@ -24,7 +24,27 @@ function statusText(r){
   if(r.candidates.length>8)lines.push('Additional candidates are available in the staging website.');
   return lines.join('\n').slice(0,1950);
 }
-function createStagedRegistrationHandler({runtime,guildId,actors}){
+// Only safe predefined diagnostics are surfaced. Never include raw SQL or tokens.
+function failureReason(error){
+  const known=new Map([
+    ['Invalid main','Enter only the primary RSN (1–12 characters; letters, numbers, spaces, underscores or hyphens).'],
+    ['Invalid alternates','Enter up to ten alternate RSNs separated by commas. Each RSN must be 1–12 characters.'],
+    ['Duplicate account','The primary and alternate RSNs must be different.'],
+    ['Invalid operationId','The interaction operation ID was invalid.'],
+    ['Invalid candidateId','Copy the candidate UUID from the status command.'],
+    ['Invalid name','Enter the exact confirmed RuneScape name.'],
+    ['Invalid contentDigest','Copy the exact requirements digest from status.'],
+    ['Invalid accountId','Copy the account UUID from nickname options.'],
+    ['Invalid expected','Copy the current nickname revision from nickname options.'],
+    ['Query read timeout','The local database query timed out. Refresh status before retrying.']
+  ]);
+  if(known.has(error?.message))return known.get(error.message);
+  if(error?.code==='42501')return 'The current registration state or permission does not allow this operation.';
+  if(error?.code==='40001'||error?.code==='40P01')return 'The operation conflicted with another transaction. Refresh status.';
+  if(error?.code==='22023')return 'The operation input was rejected. Refresh status.';
+  return 'Operation blocked or uncertain. Refresh staging registration status.';
+}
+function createStagedRegistrationHandler({runtime,guildId,actors,logger=console}){
   if(!runtime?.invoke||!snowflake(guildId)||!Array.isArray(actors))throw Error('Explicit staging registration scope required');
   const allowed=new Map(actors.filter(a=>a.guildId===guildId).map(a=>[a.discordId,Object.freeze({...a})]));
   return async interaction=>{
@@ -51,7 +71,11 @@ function createStagedRegistrationHandler({runtime,guildId,actors}){
       content=action==='registration.status'||action==='registration.intake'?statusText(r):
         action==='nickname.options'?JSON.stringify(r,null,2).slice(0,1900):
         'Staging operation: '+(typeof r==='string'?r:JSON.stringify(r))+'\nUse /staging-register status to refresh.';
-    }catch{content='Operation blocked or uncertain. Refresh staging registration status.';}
+    }catch(error){
+      content=failureReason(error);
+      const code=typeof error?.code==='string'&&/^[0-9A-Z]{5}$/.test(error.code)?error.code:'local';
+      logger.warn('[Staging registration]',{action,code,reason:content});
+    }
     await interaction.editReply({content:content.slice(0,1950),allowedMentions:{parse:[]}});
     return true;
   };
