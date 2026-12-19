@@ -15,10 +15,11 @@ async function main() {
       c.http?.port !== 55891) throw Error('Only explicitly configured disposable local PostgreSQL is supported');
   const db = new PgClient({host:c.db.host,port:c.db.port,database:c.db.database,user:c.db.user,password:c.db.password,ssl:false,connectionTimeoutMillis:3000,query_timeout:10000});
   await db.connect();
-  let server, client, stopping = false, timer;
+  let server, runtimeServer, client, stopping = false, timer, runtimeTimer, workers, runtime;
   const cleanup = async () => {
-    stopping = true; clearTimeout(timer);
+    stopping = true; clearTimeout(timer); clearTimeout(runtimeTimer);
     if (client) client.destroy();
+    if (runtimeServer) await new Promise(resolve=>runtimeServer.close(resolve));
     if (server) await new Promise(resolve=>server.close(resolve));
     await db.end();
   };
@@ -27,6 +28,19 @@ async function main() {
     if (r.rows?.[0]?.allowed !== true) throw Error('Database staging guard rejected connection');
     const store = createStagingWheelStore(db);
     server = await listenStagingWheelHttp({store,actor:c.actor,token:c.http.token,origin:c.http.origin,eventIds:c.eventIds},c.http.port);
+    let wom, roleTransport;
+    if (c.runtime?.enabled === true) {
+      const {createStagedRuntime}=require('../src/utils/stagedRuntimeService');
+      const {createFixtureWomProvider,createReadOnlyWomProvider}=require('../src/utils/stagedWomProvider');
+      const {listenStagedRuntimeHttp}=require('../src/utils/stagedRuntimeHttp');
+      if (!Array.isArray(c.runtime.personas)||!c.runtime.personas.length||!Array.isArray(c.runtime.clanIds)||
+          !c.runtime.personas.every(p=>c.runtime.clanIds.includes(p.actor?.clanId))) throw Error('Runtime persona scope required');
+      if (c.runtime.wom?.mode==='read-only') wom=createReadOnlyWomProvider(c.runtime.wom);
+      else if (c.runtime.wom?.mode==='fixture') wom=createFixtureWomProvider(c.runtime.wom.fixtures);
+      else throw Error('Explicit WOM mode required');
+      runtime=createStagedRuntime({db,wom});
+      runtimeServer=await listenStagedRuntimeHttp({runtime,personas:c.runtime.personas,origin:c.runtime.origin},55892);
+    }
     if (c.discord?.enabled === true) {
       if (typeof c.discord.token !== 'string' || !c.discord.token || !c.discord.guildId || !Array.isArray(c.discord.channelIds) ||
           c.discord.confirmIsolatedTestGuild !== true) throw Error('Dedicated test bot and explicit isolated guild required');
@@ -47,8 +61,18 @@ async function main() {
         const guild = await client.guilds.fetch(c.discord.guildId);
         if (guild.id !== c.discord.guildId) throw Error('Wrong test guild');
         await guild.commands.create(command);
+        if(runtime) await guild.commands.create(require('../src/utils/stagedRegistrationCommand').command);
       }
       client.on(Events.InteractionCreate, interaction=>{void handle(interaction).catch(()=>console.error('Staging command failed.'));});
+      if(runtime) {
+        const {createStagedRegistrationHandler}=require('../src/utils/stagedRegistrationCommand');
+        const register=createStagedRegistrationHandler({runtime,guildId:c.discord.guildId,actors:c.runtime.personas.map(p=>p.actor)});
+        client.on(Events.InteractionCreate,i=>{void register(i).catch(()=>console.error('Staged registration blocked.'));});
+        if(c.runtime.roleDelivery?.enabled===true) {
+          const {createStagedDiscordRoleTransport}=require('../src/utils/stagedDiscordRoleTransport');
+          roleTransport=createStagedDiscordRoleTransport(client,{guildId:c.discord.guildId,userIds:c.runtime.personas.filter(p=>p.actor.guildId===c.discord.guildId).map(p=>p.actor.discordId),roleIds:c.runtime.roleDelivery.roleIds,confirmIsolatedTestGuild:true});
+        }
+      }
       const transport = createIsolatedDiscordWheelTransport(client,{guildId:c.discord.guildId,channelIds:c.discord.channelIds});
       async function tick() {
         if (stopping) return;
@@ -57,6 +81,17 @@ async function main() {
         finally { if (!stopping) timer=setTimeout(tick,15000); }
       }
       void tick();
+    }
+    if(runtime) {
+      const {createOperationalWorkers}=require('../src/utils/stagedOperationalWorkers');
+      workers=createOperationalWorkers({db,wom,clanIds:c.runtime.clanIds,roleTransport,roleMode:roleTransport?'isolated-test-guild':'fixture'});
+      async function runtimeTick(){
+        if(stopping)return;
+        try{await workers.tick();}catch{console.error('Staged operational tick blocked.');}
+        finally{if(!stopping)runtimeTimer=setTimeout(runtimeTick,60000);}
+      }
+      if(c.runtime.workers===true)void runtimeTick();
+      console.log('Staged operations API ready at 127.0.0.1:55892.');
     }
     console.log('Local staging wheel API ready at 127.0.0.1:55891. No production dispatcher loaded.');
     for (const signal of ['SIGINT','SIGTERM']) process.once(signal,()=>{void cleanup().finally(()=>process.exit(0));});

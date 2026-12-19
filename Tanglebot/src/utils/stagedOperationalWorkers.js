@@ -1,0 +1,60 @@
+'use strict';
+const {randomUUID}=require('node:crypto');
+const {runStagedRoleDelivery}=require('./stagedRoleDelivery');
+const UUID=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+function createOperationalWorkers({db,wom,clanIds,roleTransport=null,roleMode='fixture'}){
+  if(!db?.query||!wom?.membership||!wom?.competition||!Array.isArray(clanIds)||!clanIds.length||!clanIds.every(x=>UUID.test(x)))throw Error('Explicit staging worker scope required');
+  const query=(sql,params=[])=>db.query(sql,params);
+  const call=async(sql,params)=>(await query(sql,params)).rows[0]?.value??null;
+  const guard=async()=>{if(await call('SELECT clan_internal.stage_rollout_guard() AS value')!==true)throw Error('Staging guard denied');};
+  const roleStore={
+    claim:id=>call('SELECT clan_internal.stage_claim_role_delivery($1::uuid) AS value',[id]),
+    current:(id,t)=>call('SELECT clan_internal.stage_role_delivery_current($1::uuid,$2::uuid) AS value',[id,t]),
+    record:(id,t,o,roles)=>call('SELECT clan_internal.stage_record_role_delivery($1::uuid,$2::uuid,$3::text,$4::text[]) AS value',[id,t,o,roles]),
+  };
+  async function pollClan(clan){
+    await guard();
+    const group=await call('SELECT wom_group_id::text AS value FROM public.clans WHERE id=$1::uuid AND active',[clan]);
+    if(!group)return 'no_group';
+    const job=await call('SELECT clan_internal.stage_schedule_membership_poll($1::uuid) AS value',[clan]);
+    const token=await call('SELECT clan_internal.stage_lease_membership_poll($1::uuid) AS value',[job]);
+    if(!token)return 'not_claimed';
+    let data;
+    try{data=await wom.membership(group);}catch{data={complete:false,members:[]};}
+    const complete=data?.complete===true&&Array.isArray(data.members);
+    const result=await call('SELECT clan_internal.stage_finish_membership_observation($1::uuid,$2::uuid,$3::uuid,$4::jsonb,$5::boolean) AS value',
+      [job,token,randomUUID(),JSON.stringify(complete?data.members:[]),complete]);
+    return result?.state??'review';
+  }
+  async function finalCompetitions(){
+    await guard();
+    const rows=(await query(`SELECT id,wom_competition_id::text,ends_at FROM clan_internal.competition_final_plans p
+      WHERE clan_id=ANY($1::uuid[]) AND ends_at<=clock_timestamp() AND NOT EXISTS(SELECT 1 FROM clan_internal.competition_final_snapshots s WHERE s.plan_id=p.id)
+      ORDER BY ends_at,id LIMIT 20`,[clanIds])).rows;
+    let complete=0,waiting=0;
+    for(const p of rows){
+      try{
+        const data=await wom.competition(p.wom_competition_id,p.ends_at);
+        if(data?.complete!==true||!Array.isArray(data.results)){waiting++;continue;}
+        const state=await call('SELECT clan_internal.stage_competition_final($1::uuid,$2::uuid,clock_timestamp(),$3::boolean,$4::jsonb) AS value',[randomUUID(),p.id,true,JSON.stringify(data.results)]);
+        if(state==='staging_final'||state==='already_recorded')complete++;else waiting++;
+      }catch{waiting++;}
+    }
+    return {complete,waiting};
+  }
+  async function deliverRoles(){
+    await guard();
+    if(!roleTransport)return {attempted:0};
+    const rows=(await query(`SELECT j.id FROM clan_internal.role_delivery_jobs j
+      WHERE j.clan_id=ANY($1::uuid[]) AND ((j.status IN('queued','retry') AND coalesce(j.next_attempt_at,clock_timestamp())<=clock_timestamp()) OR j.status='running') ORDER BY j.created_at,j.id LIMIT 20`,[clanIds])).rows;
+    let attempted=0;for(const row of rows){try{await runStagedRoleDelivery({mode:roleMode,jobId:row.id,store:roleStore,transport:roleTransport});attempted++;}catch{/* lease reconciliation owns uncertainty */}}
+    return {attempted};
+  }
+  let running=false;
+  return{pollClan:clan=>{if(!clanIds.includes(clan))throw Error('Clan outside scope');return pollClan(clan);},finalCompetitions,deliverRoles,
+    async tick(){if(running)return {state:'already_running'};running=true;try{
+      const membership=[];for(const clan of clanIds){try{membership.push(await pollClan(clan));}catch{membership.push('review');}}
+      return {membership,competitions:await finalCompetitions(),roles:await deliverRoles()};
+    }finally{running=false;}}};
+}
+module.exports={createOperationalWorkers};

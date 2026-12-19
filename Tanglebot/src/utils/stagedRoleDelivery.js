@@ -15,8 +15,8 @@ function validatePlan(plan) {
   }
 }
 async function runStagedRoleDelivery({ mode, jobId, store, transport }) {
-  if (mode !== 'fixture' || !store || !transport || transport.fixtureOnly !== true) {
-    throw new Error('Only disconnected fixture transport is supported');
+  if (!store || !transport || !((mode === 'fixture' && transport.fixtureOnly === true) || (mode === 'isolated-test-guild' && transport.isolatedTestGuild === true))) {
+    throw new Error('Only disconnected fixture or explicit isolated test guild transport is supported');
   }
   const plan = await store.claim(jobId);
   if (!plan) return 'not_claimed';

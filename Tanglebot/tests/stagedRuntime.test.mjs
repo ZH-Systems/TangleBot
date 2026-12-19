@@ -1,0 +1,73 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {createRequire} from 'node:module';
+const require=createRequire(import.meta.url);
+const {createStagedRuntime}=require('../src/utils/stagedRuntimeService');
+const {createFixtureWomProvider,createReadOnlyWomProvider}=require('../src/utils/stagedWomProvider');
+const {createStagedRuntimeHttp}=require('../src/utils/stagedRuntimeHttp');
+const {createStagedRegistrationHandler}=require('../src/utils/stagedRegistrationCommand');
+const {createStagedDiscordRoleTransport}=require('../src/utils/stagedDiscordRoleTransport');
+const {createOperationalWorkers}=require('../src/utils/stagedOperationalWorkers');
+const actor={clanId:'10000000-0000-0000-0000-000000000001',guildId:'123456789012346000',discordId:'123456789012346198',displayName:'Fixture',userId:null};
+const uuid='10000000-0000-0000-0000-000000000002';
+test('runtime denies arbitrary actions, duplicate RSNs and unauthorized staff before mutation',async()=>{
+ const queries=[];
+ const r=createStagedRuntime({db:{async query(sql){queries.push(sql);return {rows:[{value:true}]};}},wom:createFixtureWomProvider()});
+ await assert.rejects(r.invoke(actor,'arbitrary.sql',{}),{code:'22023'});
+ await assert.rejects(r.invoke(actor,'staff.reviewQueue',{}),{code:'42501'});
+ await assert.rejects(r.invoke(actor,'registration.intake',{operationId:uuid,main:'Rune One',alternates:['Rune_One']}),{code:'22023'});
+ assert(queries.every(q=>q.includes('stage_rollout_guard')||q.includes('public.clans')));
+});
+test('runtime fails closed before querying scoped state if staging guard is false',async()=>{
+ let n=0;const r=createStagedRuntime({db:{async query(){n++;return {rows:[{value:false}]};}},wom:createFixtureWomProvider()});
+ await assert.rejects(r.invoke(actor,'registration.status',{}),{code:'42501'});assert.equal(n,1);
+});
+test('HTTP persona actor is server-selected and foreign origins and caller actor rejected',async()=>{
+ const seen=[];const token='x'.repeat(48);
+ const server=createStagedRuntimeHttp({runtime:{async invoke(...args){seen.push(args);return 'ok';}},personas:[{actor,token}],origin:'http://127.0.0.1:5173'});
+ await new Promise(r=>server.listen(0,'127.0.0.1',r));
+ try{
+  const post=(body,origin='http://127.0.0.1:5173',t=token)=>fetch('http://127.0.0.1:'+server.address().port+'/runtime',{method:'POST',headers:{Origin:origin,Authorization:'Bearer '+t,'Content-Type':'application/json'},body:JSON.stringify(body)});
+  assert.equal((await post({action:'registration.status',input:{}})).status,200);
+  assert.deepEqual(seen,[[actor,'registration.status',{}]]);
+  assert.equal((await post({action:'registration.status',input:{},actor})).status,400);
+  assert.equal((await post({action:'registration.status',input:{}},'http://example.com')).status,403);
+  assert.equal((await post({action:'registration.status',input:{}},undefined,'y'.repeat(48))).status,401);
+  assert.equal(seen.length,1);
+ }finally{await new Promise(r=>server.close(r));}
+});
+test('WOM lookup is GET-only and exact, rejects mismatched identity',async()=>{
+ let request;
+ const wom=createReadOnlyWomProvider({fetchFn:async(url,opts)=>{request={url,opts};return new Response(JSON.stringify({id:4,username:'wrong',displayName:'wrong',status:'active'}));}});
+ assert.deepEqual(await wom.lookup('Rune Name'),{status:'review'});
+ assert.match(request.url,/^https:\/\/api\.wiseoldman\.net\/v2\/players\//);assert.equal(request.opts.method,'GET');
+});
+test('WOM competition waits when participant update evidence is absent',async()=>{
+ const end='2026-01-01T00:00:00Z';
+ const wom=createReadOnlyWomProvider({competitionIds:['7'],now:()=>Date.parse('2026-01-02'),fetchFn:async()=>new Response(JSON.stringify({id:7,endsAt:end,participations:[{player:{id:4,updatedAt:'2026-01-02'},progress:{gained:20}}]}))});
+ assert.deepEqual(await wom.competition('7',end),{complete:false,results:[]});
+ await assert.rejects(wom.competition('8',end));
+});
+test('fixture WOM does not call network and does not treat unavailable group as empty complete',async()=>{
+ const wom=createFixtureWomProvider();
+ assert.deepEqual(await wom.membership('99'),{complete:false,members:[]});
+ assert.deepEqual(await wom.lookup('Unknown'),{status:'not_found'});
+});
+test('Discord registration ignores unapproved guild and subject',async()=>{
+ const h=createStagedRegistrationHandler({runtime:{invoke(){assert.fail('Unexpected execution');}},guildId:actor.guildId,actors:[actor]});
+ assert.equal(await h({isChatInputCommand:()=>true,commandName:'staging-register',guildId:'123456789012346999'}),false);
+ assert.equal(await h({isChatInputCommand:()=>true,commandName:'staging-register',guildId:actor.guildId,id:'123456789012346777',user:{id:'123456789012346888'}}),false);
+});
+test('role transport rejects unapproved targets before Discord fetch',async()=>{
+ let n=0;const transport=createStagedDiscordRoleTransport({guilds:{fetch(){n++;}}},{guildId:actor.guildId,userIds:[actor.discordId],roleIds:['123456789012346001','123456789012346002','123456789012346003'],confirmIsolatedTestGuild:true});
+ await assert.rejects(transport.getMember(actor.guildId,'123456789012346999'));
+ await assert.rejects(transport.getRole(actor.guildId,'123456789012346999'));
+ assert.equal(n,0);
+});
+test('membership worker completes only through fenced transaction after provider timeout',async()=>{
+ const sqls=[];const db={async query(sql,params){sqls.push([sql,params]);let value=true;if(sql.includes('wom_group_id'))value='1';if(sql.includes('schedule_membership')||sql.includes('lease_membership'))value=uuid;if(sql.includes('finish_membership'))value={state:'partial'};return {rows:[{value}]};}};
+ const wom={async membership(){throw Error('unavailable');},competition:async()=>({complete:false})};
+ const workers=createOperationalWorkers({db,wom,clanIds:[actor.clanId]});
+ assert.equal(await workers.pollClan(actor.clanId),'partial');
+ assert.equal(sqls.at(-1)[1].at(-1),false);assert.match(sqls.at(-1)[0],/stage_finish_membership_observation/);
+});
