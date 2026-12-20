@@ -109,3 +109,19 @@ test('animation claim resolves final tile by committed identity within its event
   const empty = createStagingWheelStore({query:async(sql)=>({rows:[sql.includes('AS allowed')?{allowed:true}:{value:null}]})});
   assert.equal(await empty.claimAnimation(claim),null);
 });
+
+test('delivered wheel verification fetches fresh Discord message and checks exact GIF', async () => {
+  const {verifyDeliveredWheel}=require('../src/utils/stagedWheelVerification');
+  const row={message_id:message,guild_id:guild,channel_id:channel,completed:'Complete Vorkath',landed:'Defeat Zulrah',distance:2};
+  const response={id:message,channelId:channel,author:{id:'bot'},content:resultText(plan),attachments:new Map([['gif',{name:'wheel.gif',size:12}]])};
+  const calls=[];
+  const client={user:{id:'bot'},channels:{fetch:async id=>({id,guildId:guild,messages:{fetch:async opts=>{calls.push(opts);return response;}}})}};
+  const args={client,guildId:guild,channelId:channel,row};
+  assert.deepEqual(await verifyDeliveredWheel(args),{content:resultText(plan),attachment:'wheel.gif'});
+  assert.deepEqual(calls,[{message,force:true,cache:false}]);
+  response.content='Spinning the wheel';
+  await assert.rejects(verifyDeliveredWheel(args),/Delivered wheel text mismatch/);
+  response.content=resultText(plan);response.attachments.clear();
+  await assert.rejects(verifyDeliveredWheel(args),/Delivered wheel GIF missing/);
+  await assert.rejects(verifyDeliveredWheel({...args,row:{...row,guild_id:'999999999999999999'}}),/guild mismatch/);
+});

@@ -8,11 +8,13 @@ const {createFixtureWomProvider,createReadOnlyWomProvider}=require('../src/utils
 const {createOperationalWorkers}=require('../src/utils/stagedOperationalWorkers');
 const {createPublicationWorker,createPublicationTransport}=require('../src/utils/stagedPublication');
 const {createStagingWheelStore,createIsolatedDiscordWheelTransport,runEventWheelDelivery}=require('../src/utils/eventWheelDelivery');
+const {verifyDeliveredWheel}=require('../src/utils/stagedWheelVerification');
 const fixed=n=>'a3000000-0000-4000-8000-'+String(n).padStart(12,'0');
 const clan=fixed(1), event=fixed(3), team=fixed(4);
 const plan=fixed(600), announcement=fixed(601), competition='987654903', end='2020-01-01T00:00:00.000Z';
 async function main(){
- if(process.argv.length!==3)throw Error('Provide the existing private interactive staging configuration');
+ const verifyOnly=process.argv.length===4&&process.argv[3]==='--verify-delivered';
+ if(process.argv.length!==3&&!verifyOnly)throw Error('Provide the existing private interactive staging configuration, optionally --verify-delivered');
  const c=JSON.parse(fs.readFileSync(process.argv[2],'utf8'));
  const a=c.actor, d=c.discord;
  assert(c.mode==='isolated-staging'&&c.db?.host==='127.0.0.1'&&c.db.port===55890&&c.db.database==='tangle_rollout_staging_smoke'&&c.db.user==='postgres');
@@ -27,6 +29,7 @@ async function main(){
  const check=async(sql,args=[])=>assert.equal(await value(sql,args),true);
  try{
   await db.connect();
+  if(verifyOnly)await db.query('BEGIN READ ONLY');
   await check('SELECT clan_internal.stage_rollout_guard() AS value');
   await check("SELECT to_regprocedure('clan_internal.stage_begin_publication(uuid,text,uuid,text)') IS NOT NULL AS value");
   await check('SELECT EXISTS(SELECT 1 FROM public.clans WHERE id=$1 AND discord_server_id=$2 AND wom_group_id=987654900 AND active) AS value',[clan,d.guildId]);
@@ -37,6 +40,34 @@ async function main(){
   assert.equal(client.application.id,d.applicationId);assert.equal(client.guilds.cache.size,1);assert(client.guilds.cache.has(d.guildId));
   const transport=createPublicationTransport(client,{guildId:d.guildId,channelIds:[channel]});
   await transport.verify(d.guildId,channel);
+  async function verifyWheelAndWom(){
+    const row=(await db.query(`SELECT j.message_id,j.guild_id,j.channel_id,b.title AS completed,f.title AS landed,r.distance
+      FROM clan_internal.event_wheel_animation_jobs j
+      JOIN clan_internal.event_wheel_entitlements e ON e.claim_id=j.claim_id
+      JOIN clan_internal.event_wheel_results r ON r.claim_id=j.claim_id
+      JOIN public.board_tiles b ON b.id=e.tile_id
+      JOIN public.board_tiles f ON f.id=r.final_tile_id
+      WHERE e.submission_id=$1 AND e.event_id=$2 AND e.team_id=$3 AND j.state='delivered'`,[fixed(630),event,team])).rows[0];
+    const verified=await verifyDeliveredWheel({client,guildId:d.guildId,channelId:channel,row});
+    console.log('Wheel: exact three-line result and animation attachment verified.');
+    console.log(verified.content);
+    console.log('4/4: public WOM read-only lookup (not connected to the staging roster)');
+    const live=createReadOnlyWomProvider();
+    const observed=await live.lookup('Zezima');
+    assert.equal(observed.status,'observed','Live WOM lookup must return an exact verified provider identity');
+    console.log('WOM public lookup observed. No player update, group mutation or competition mutation.');
+    console.log('Interactive publication checkpoint passed. No production changes.');
+  }
+  if(verifyOnly){
+    console.log('Read-only verification of existing checkpoint. No spins, sends, edits or database writes.');
+    await check("SELECT count(*)=1 AS value FROM clan_internal.competition_delivery_receipts WHERE announcement_id=$1 AND outcome='delivered'",[announcement]);
+    await check(`SELECT count(*)=4 AS value FROM clan_internal.publication_intents i
+      JOIN clan_internal.publication_receipts r ON r.operation_id=i.operation_id
+      WHERE i.board_job_id=ANY($1::uuid[]) AND r.outcome IN('delivered','unchanged')`,[[fixed(620),fixed(621),fixed(622),fixed(623)]]);
+    console.log('1/4 and 2/4: prior competition and board receipts confirmed.');
+    console.log('3/4: fresh Discord message verification');
+    await verifyWheelAndWom();return;
+  }
   const worker=createPublicationWorker({db,transport,clanIds:[clan]});
   const results=[{player_id:987654901,rsn:'Stage Main',gained:1200,rank:1},{player_id:987654902,rsn:'Stage Alt',gained:750,rank:2}];
   console.log('1/4: complete competition results gate and single Discord announcement');
@@ -112,19 +143,7 @@ async function main(){
   if(await value("SELECT state AS value FROM clan_internal.event_wheel_animation_jobs WHERE claim_id=$1",[claim])!=='delivered'){
     assert.equal(await runEventWheelDelivery({claimId:claim,store:wheelStore,transport:wheelTransport}),'delivered');
   }
-  const wheelMessage=(await db.query("SELECT j.message_id,b.title AS completed,f.title AS landed,r.distance FROM clan_internal.event_wheel_animation_jobs j JOIN clan_internal.event_wheel_entitlements e ON e.claim_id=j.claim_id JOIN clan_internal.event_wheel_results r ON r.claim_id=j.claim_id JOIN public.board_tiles b ON b.id=e.tile_id JOIN public.board_tiles f ON f.id=r.final_tile_id WHERE j.claim_id=$1 AND j.state='delivered'",[claim])).rows[0];
-  assert(wheelMessage);
-  const ch=await client.channels.fetch(channel);const m=await ch.messages.fetch(wheelMessage.message_id);
-  assert.equal(m.author.id,client.user.id);
-  assert.equal(m.content,`Completed: ${wheelMessage.completed}\nWheel result: ${wheelMessage.distance}\nLanded on: ${wheelMessage.landed}`);
-  assert(m.attachments.size>0);
-  console.log('Wheel: exact three-line result and animation attachment verified.');
-  console.log('4/4: public WOM read-only lookup (not connected to the staging roster)');
-  const live=createReadOnlyWomProvider();
-  const observed=await live.lookup('Zezima');
-  assert.equal(observed.status,'observed','Live WOM lookup must return an exact verified provider identity');
-  console.log('WOM public lookup observed. No player update, group mutation or competition mutation.');
-  console.log('Interactive publication checkpoint passed. No production changes.');
- }finally{clearTimeout(readyTimer);client.destroy();await db.end();}
+  await verifyWheelAndWom();
+ }finally{clearTimeout(readyTimer);client.destroy();if(verifyOnly)await db.query('ROLLBACK').catch(()=>{});await db.end();}
 }
-main().catch(e=>{console.error('Interactive checkpoint blocked:',e.code||e.name||'unknown');console.error('Inspect the last checkpoint line. No automatic retry of uncertain Discord delivery.');process.exitCode=1;});
+main().catch(e=>{console.error('Interactive checkpoint blocked:',e.code||e.name||'unknown');if(e.code==='ERR_ASSERTION')console.error(e.message);console.error('Inspect the last checkpoint line. No automatic retry of uncertain Discord delivery.');process.exitCode=1;});
