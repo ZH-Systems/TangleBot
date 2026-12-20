@@ -1,0 +1,47 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {createRequire} from 'node:module';
+const require=createRequire(import.meta.url);
+const {createStagedEnrollment}=require('../src/utils/stagedEnrollment');
+const {createStagedOnboardingHandler,view}=require('../src/utils/stagedOnboardingInteraction');
+const a={clanId:'10000000-0000-4000-8000-000000000001',guildId:'123456789012346000',discordId:'123456789012346198',displayName:'Stage User',userId:null};
+const channel='123456789012346010',reg='123456789012346001',registered='123456789012346002',guest='123456789012346003';
+test('enrollment detects only present member, fences prompt, requires unregistered role',async()=>{
+ let roles=[],present=false,intent=false,sends=0;const calls=[];
+ const db={query:async(sql,params)=>{
+  calls.push(sql);let value=true;
+  if(sql.includes('registration_versions'))value='campaign';
+  if(sql.includes('stage_registration_member'))value='member';
+  if(sql.includes('registration_enforcement_requirements'))value='requirement';
+  if(sql.includes('stage_desired_access_roles'))value={guild_id:a.guildId,discord_user_id:a.discordId,desired_role_ids:[reg],managed_role_ids:[reg,registered,guest]};
+  if(sql.includes('unregistered_role_id'))value=reg;
+  if(sql.includes('stage_begin_enrollment_prompt')){value=intent?null:'intent';intent=true;}
+  if(sql.includes('stage_finish_enrollment_prompt'))assert.deepEqual(params,['intent','sent','123456789012346111']);
+  return {rows:[{value}]};
+ }};
+ const roleTransport={isolatedTestGuild:true,getMember:async()=>{if(!present)throw Error('not joined');return {guildId:a.guildId,userId:a.discordId,manageable:true,roleIds:roles};}};
+ const client={channels:{fetch:async()=>({id:channel,guildId:a.guildId,send:async p=>{sends++;assert.deepEqual(p.allowedMentions,{parse:[],users:[a.discordId]});assert.equal(p.components[0].components[0].custom_id,'staging-onboard:start:'+a.discordId);return {id:'123456789012346111'};}})}};
+ const worker=createStagedEnrollment({db,roleTransport,client,guildId:a.guildId,channelId:channel,actors:[a]});
+ assert.deepEqual(await worker.prepareAll(),[]);
+ assert(!calls.some(s=>s.includes('stage_registration_member')));
+ present=true;const prepared=await worker.prepareAll();assert.equal(prepared.length,1);
+ assert.deepEqual(await worker.notifyAll(prepared),['not_ready']);
+ roles=[reg,registered];assert.deepEqual(await worker.notifyAll(prepared),['not_ready']);
+ roles=[reg];assert.deepEqual(await worker.notifyAll(prepared),['sent']);
+ assert.deepEqual(await worker.notifyAll(prepared),['not_claimed']);assert.equal(sends,1);
+});
+test('only targeted user can open modal; intake automatically resolves candidate through runtime',async()=>{
+ const calls=[],candidate='10000000-0000-4000-8000-000000000002';
+ const status={registration:{status:'draft',accepted_requirements_version:null},readiness:'draft',campaign:{requirements_text:'Read me',content_digest:'a'.repeat(64)},candidates:[{id:candidate,submitted_rsn:'Stage Name',status:'pending',desired_primary:true}]};
+ const h=createStagedOnboardingHandler({guildId:a.guildId,actors:[a],runtime:{invoke:async(actor,action,input)=>{calls.push({actor,action,input});return status;}}});
+ let modal;
+ const button={guildId:a.guildId,user:{id:a.discordId},id:'123456789012346112',isButton:()=>true,showModal:async v=>{modal=v;}};
+ assert.equal(await h({...button,customId:'staging-onboard:start:123456789012346999'}),false);
+ assert.equal(await h({...button,customId:'staging-onboard:start:'+a.discordId}),true);
+ assert.equal(modal.components[0].components[0].custom_id,'main');
+ let reply;await h({guildId:a.guildId,user:{id:a.discordId},id:'123456789012346113',customId:'staging-onboard:intake',isModalSubmit:()=>true,fields:{getTextInputValue:k=>k==='main'?'Stage Name':''},deferReply:async()=>{},editReply:async p=>{reply=p;}});
+ assert.deepEqual(calls.map(c=>c.action),['registration.intake','registration.lookup','registration.status']);
+ assert.match(reply.content,/Read me/);
+ assert(reply.components.flatMap(r=>r.components).some(b=>b.custom_id==='staging-onboard:accept:'+'a'.repeat(64)));
+ assert(!reply.components.flatMap(r=>r.components).some(b=>b.custom_id==='staging-onboard:complete'));
+});
