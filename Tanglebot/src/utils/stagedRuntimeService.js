@@ -69,7 +69,9 @@ function createStagedRuntime({db,wom,onAccessQueued=()=>{}}) {
       LEFT JOIN clan_internal.registration_bundle_access b ON b.registration_id=s.registration_id
       LEFT JOIN LATERAL(SELECT outcome FROM clan_internal.registration_bundle_membership_results z WHERE z.registration_id=b.registration_id ORDER BY z.recorded_at DESC,z.snapshot_id DESC LIMIT 1)x ON true
       WHERE s.registration_id=$1 ORDER BY s.recorded_at DESC,s.operation_id DESC LIMIT 1`,[r.id]):null;
-    return {campaign:v,registration:r,memberId:m,candidates:rows,readiness,canComplete:canComplete&&!bundle,lookupMode:wom.fixtureOnly?'fixture':'read-only',bundle};
+    const accessDelivery=r?.status==='complete'?await call(`SELECT status AS value FROM clan_internal.role_delivery_jobs
+      WHERE clan_id=$1::uuid AND clan_member_id=$2::uuid AND registration_id=$3::uuid ORDER BY created_at DESC,id DESC LIMIT 1`,[a.clanId,m,r.id]):null;
+    return {campaign:v,registration:r,memberId:m,candidates:rows,readiness,canComplete:canComplete&&!bundle,lookupMode:wom.fixtureOnly?'fixture':'read-only',bundle,accessDelivery};
   }
   const id=validId, text=reason, gp=exactInt;
   const acts={
@@ -87,6 +89,8 @@ function createStagedRuntime({db,wom,onAccessQueued=()=>{}}) {
     },
     'registration.submitBundle':async(a,b)=>{
       shape(b,{operationId:id,main:rsn,alternates:v=>Array.isArray(v)&&v.length<=10&&v.every(rsn),contentDigest:digest,attested:v=>v===true});
+      const names=[b.main,...b.alternates].map(x=>x.trim().toLowerCase().replace(/[_-]/g,' '));
+      if(new Set(names).size!==names.length)fail('Duplicate account');
       const v=await campaign(a);if(v.content_digest!==b.contentDigest)denied();
       const m=await call('SELECT clan_internal.stage_registration_member($1::uuid,$2::uuid,$3::text,$4::text,$5::text) AS value',[b.operationId,a.clanId,a.guildId,a.discordId,a.displayName]);
       await call('SELECT clan_internal.stage_submit_registration_bundle($1::uuid,$2::uuid,$3::uuid,$4::text,$5::text,$6::text[],$7::text,$8::boolean) AS value',[b.operationId,a.clanId,m,a.discordId,b.main.trim(),b.alternates.map(x=>x.trim()),b.contentDigest,true]);
@@ -101,7 +105,7 @@ function createStagedRuntime({db,wom,onAccessQueued=()=>{}}) {
       FROM clan_internal.registration_bundle_submissions s JOIN clan_internal.member_registrations r ON r.id=s.registration_id
       JOIN clan_internal.registration_versions v ON v.id=r.version_id JOIN public.clan_members m ON m.id=r.clan_member_id
       JOIN clan_internal.registration_candidates c ON c.registration_id=r.id AND c.status<>'withdrawn'
-      LEFT JOIN LATERAL(SELECT * FROM clan_internal.registration_wom_observations x WHERE x.candidate_id=c.id ORDER BY x.recorded_at DESC,x.attempt_id DESC LIMIT 1)o ON true
+      LEFT JOIN LATERAL(SELECT * FROM clan_internal.registration_wom_observations x WHERE x.candidate_id=c.id AND (c.status<>'pending' OR x.lookup_revision=c.lookup_revision) ORDER BY x.recorded_at DESC,x.attempt_id DESC LIMIT 1)o ON true
       WHERE v.clan_id=$1 AND v.status='active' AND r.status='draft'
       AND NOT EXISTS(SELECT 1 FROM clan_internal.registration_bundle_decisions d WHERE d.submission_id=s.operation_id)
       AND NOT EXISTS(SELECT 1 FROM clan_internal.registration_bundle_submissions n WHERE n.registration_id=s.registration_id AND (n.recorded_at,n.operation_id)>(s.recorded_at,s.operation_id))
@@ -123,7 +127,7 @@ function createStagedRuntime({db,wom,onAccessQueued=()=>{}}) {
        AND NOT EXISTS(SELECT 1 FROM clan_internal.registration_bundle_decisions d WHERE d.submission_id=s.operation_id)`,[b.submissionId,a.clanId]);
        if(pending){
         const candidates=(await query(`SELECT c.id,c.submitted_rsn,c.status,o.observed_at,o.provider_outcome FROM clan_internal.registration_candidates c
-        LEFT JOIN LATERAL(SELECT * FROM clan_internal.registration_wom_observations x WHERE x.candidate_id=c.id ORDER BY x.recorded_at DESC,x.attempt_id DESC LIMIT 1)o ON true
+        LEFT JOIN LATERAL(SELECT * FROM clan_internal.registration_wom_observations x WHERE x.candidate_id=c.id AND (c.status<>'pending' OR x.lookup_revision=c.lookup_revision) ORDER BY x.recorded_at DESC,x.attempt_id DESC LIMIT 1)o ON true
         WHERE c.registration_id=$1 AND c.status<>'withdrawn'`,[pending.registration_id])).rows;
         for(const c of candidates){
          if(!['review','resolved'].includes(c.status)||c.provider_outcome!=='observed')fail('All accounts must resolve before approval');
@@ -171,7 +175,7 @@ function createStagedRuntime({db,wom,onAccessQueued=()=>{}}) {
       shape(b,{});await staff(a,'registration.claims.verify');
       const pending=await query(`SELECT c.id AS candidate_id,r.clan_member_id,c.submitted_rsn,o.attempt_id AS source_attempt_id,o.provider_name,o.wom_player_id::text
        FROM clan_internal.registration_candidates c JOIN clan_internal.member_registrations r ON r.id=c.registration_id JOIN clan_internal.registration_versions v ON v.id=r.version_id
-       JOIN LATERAL (SELECT * FROM clan_internal.registration_wom_observations x WHERE x.candidate_id=c.id ORDER BY x.recorded_at DESC,x.attempt_id DESC LIMIT 1) o ON true
+       JOIN LATERAL (SELECT * FROM clan_internal.registration_wom_observations x WHERE x.candidate_id=c.id AND (c.status<>'pending' OR x.lookup_revision=c.lookup_revision) ORDER BY x.recorded_at DESC,x.attempt_id DESC LIMIT 1) o ON true
        WHERE v.clan_id=$1::uuid AND v.status='active' AND r.status='draft' AND NOT EXISTS(SELECT 1 FROM clan_internal.registration_bundle_submissions s WHERE s.registration_id=r.id) AND c.status='review' AND o.provider_outcome='observed' LIMIT 100`,[a.clanId]);
       const reviews=await query(`SELECT q.id AS review_id,c.id AS candidate_id,r.clan_member_id,c.submitted_rsn,q.reason_code,ac.id AS claim_id,ac.updated_at::text AS claim_updated_at
        FROM clan_internal.registration_reviews q JOIN clan_internal.member_registrations r ON r.id=q.registration_id JOIN clan_internal.registration_versions v ON v.id=r.version_id

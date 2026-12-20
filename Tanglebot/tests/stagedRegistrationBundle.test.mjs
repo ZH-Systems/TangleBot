@@ -29,3 +29,24 @@ test('only original recipient message may submit; worker edits in place with no 
  status={...status,registration:{status:'complete'},bundle:{decision:'approved',membership_state:'pending'}};
  await h.refreshAll();assert.equal(edits,2);
 });
+test('a committed submission is never reported as rejected because the DM edit failed',async()=>{
+ let status={campaign,candidates:[]},edits=0,submitted=0,fallbacks=0;
+ const db={query:async()=>({rows:[{channel_id:channel,message_id:message}]})};
+ const runtime={invoke:async(a,action,input)=>{
+  if(action==='registration.submitBundle'){
+   submitted++;status={campaign,registration:{status:'draft'},bundle:{submission_id:input.operationId,decision:null},candidates:[{status:'review',submitted_rsn:'Rune Main',desired_primary:true}]};
+   throw Error('response lost after commit');
+  }
+  return status;
+ }};
+ const client={user:{id:bot},users:{fetch:async()=>({id:actor.discordId,createDM:async()=>({id:channel,recipientId:actor.discordId,type:1,messages:{fetch:async()=>({id:message,author:{id:bot},edit:async()=>{if(++edits===1)throw Error('DM edit unavailable');}})}})})}};
+ const h=createStagedRegistrationBundle({db,runtime,client,guildId:actor.guildId,actors:[actor],authorizeDm:async()=>true});
+ await h.handle({guildId:null,channelId:channel,user:{id:actor.discordId},message:{id:message},id:'123456789012345682',customId:'staging-bundle:submit:'+campaign.content_digest,isModalSubmit:()=>true,isFromMessage:()=>true,deferUpdate:async()=>{},editReply:async()=>{fallbacks++;},fields:{getTextInputValue:k=>({main:'Rune Main',alts:'',consent:'I ACCEPT'}[k])}});
+ assert.equal(submitted,1);assert.equal(fallbacks,0);
+ await h.refreshAll();assert.equal(edits,2);assert.equal(submitted,1);
+});
+test('approved DM reflects confirmed role delivery separately from WOM membership',()=>{
+ const s={campaign,registration:{status:'complete'},bundle:{decision:'approved',membership_state:'pending'},candidates:[],accessDelivery:'complete'};
+ assert.match(bundleView(s).content,/Registered role has been applied/);
+ assert.match(bundleView(s).content,/membership will synchronize separately/);
+});

@@ -7,7 +7,8 @@ function bundleView(s){
  const accounts=candidates.map(c=>(c.desired_primary?'Primary: ':'Alternate: ')+c.submitted_rsn);
  const text=['**Clan registration**'];let components=[];
  if(r?.status==='complete'){
-  text.push('Registration approved. Your Registered role and nickname will be applied automatically.',...accounts);
+  text.push('Registration approved.',...accounts);
+  text.push(s.accessDelivery==='complete'?'Your Registered role has been applied.':'Your Registered role and nickname will be applied automatically.');
   if(b?.membership_state==='membership_review')text.push('Clan membership needs staff review. Your registration remains approved.');
   else if(b?.membership_state==='pending')text.push('Clan membership will synchronize separately.');
  }else if(b?.decision==='rejected'){
@@ -77,15 +78,25 @@ function createStagedRegistrationBundle({db,runtime,client,guildId,actors,author
    }
    if(!i.isModalSubmit?.()||!i.isFromMessage?.()||!action.startsWith('submit:'))return false;
    await i.deferUpdate();
+   const operation=operationId(i.id,'bundle');
    try{
     if(i.fields.getTextInputValue('consent').trim().toUpperCase()!=='I ACCEPT')throw Error('Consent required');
-    await runtime.invoke(a,'registration.submitBundle',{operationId:operationId(i.id,'bundle'),main:i.fields.getTextInputValue('main'),alternates:(i.fields.getTextInputValue('alts')||'').split(',').map(x=>x.trim()).filter(Boolean),contentDigest:action.slice(7),attested:true});
-    // Acknowledge immediately on the same original DM; WOM work happens on the timer.
-    await refresh(a,{force:true,lookup:false});
+    await runtime.invoke(a,'registration.submitBundle',{operationId:operation,main:i.fields.getTextInputValue('main'),alternates:(i.fields.getTextInputValue('alts')||'').split(',').map(x=>x.trim()).filter(Boolean),contentDigest:action.slice(7),attested:true});
    }catch(e){
     console.warn('Staging registration submission blocked:',/^[0-9A-Z]{5}$/.test(String(e?.code))?e.code:'local');
-    const s=await runtime.invoke(a,'registration.status',{}),payload=bundleView(s);
-    await i.editReply({...payload,content:('Registration was not submitted. Check the account names and type I ACCEPT.\n'+payload.content).slice(0,1950)});
+    // A transport failure may have occurred after commit. Inspect durable
+    // state, never instruct the member to submit again if it was committed.
+    let s;try{s=await runtime.invoke(a,'registration.status',{});}catch{return true;}
+    const payload=bundleView(s);
+    if(s.bundle?.submission_id!==operation){
+     await i.editReply({...payload,content:('Registration could not be confirmed. Check your account names and consent, or wait for a refresh.\n'+payload.content).slice(0,1950)});
+     return true;
+    }
+   }
+   // Submission and DM delivery are separate. If the reply edit fails the
+   // worker reconciles the original message, without another submission.
+   try{await refresh(a,{force:true,lookup:false});}catch(e){
+    console.warn('Staging bundle DM edit blocked:',e.phase||'local',/^[A-Z0-9]{5}$/.test(String(e?.code))?e.code:'local');
    }
    return true;
   }

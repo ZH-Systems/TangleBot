@@ -39,7 +39,7 @@ async function main(){
   await client.login(d.token);await ready;clearTimeout(readyTimer);
   assert.equal(client.application.id,d.applicationId);assert.equal(client.guilds.cache.size,1);assert(client.guilds.cache.has(d.guildId));
   const transport=createPublicationTransport(client,{guildId:d.guildId,channelIds:[channel]});
-  await transport.verify(d.guildId,channel);
+  if(!verifyOnly)await transport.verify(d.guildId,channel);
   async function verifyWheelAndWom(){
     const row=(await db.query(`SELECT j.message_id,j.guild_id,j.channel_id,b.title AS completed,f.title AS landed,r.distance
       FROM clan_internal.event_wheel_animation_jobs j
@@ -58,6 +58,31 @@ async function main(){
     console.log('WOM public lookup observed. No player update, group mutation or competition mutation.');
     console.log('Interactive publication checkpoint passed. No production changes.');
   }
+  async function verifyExistingAccess(){
+    const guild=await client.guilds.fetch(d.guildId);
+    let approved=0;
+    for(const {actor:p} of c.runtime.personas){
+      if(p.userId!==null||p.clanId!==clan||p.guildId!==d.guildId)continue;
+      const member=(await db.query(`SELECT m.id,r.id AS registration_id FROM public.clan_members m
+        JOIN clan_internal.member_registrations r ON r.clan_member_id=m.id AND r.status='complete'
+        JOIN clan_internal.registration_versions v ON v.id=r.version_id AND v.clan_id=$1 AND v.status='active'
+        WHERE m.discord_user_id=$2 AND m.status='active'`,[clan,p.discordId])).rows[0];
+      if(!member)continue;
+      const access=await value('SELECT clan_internal.stage_desired_access_roles($1,$2) AS value',[clan,member.id]);
+      const nick=await value('SELECT clan_internal.stage_nickname_delivery_plan($1,$2,$3) AS value',[clan,member.id,p.discordId]);
+      assert(access&&nick,'Completed registration missing expected access or nickname plan');
+      assert.equal(access.guild_id,d.guildId);
+      assert.equal(access.discord_user_id,p.discordId);
+      let observed;
+      try{observed=await guild.members.fetch({user:p.discordId,force:true,cache:false});}
+      catch(e){throw Object.assign(Error('Cannot verify approved staging member'),{code:e.code,phase:'member-read'});}
+      assert.deepEqual(access.managed_role_ids.filter(id=>observed.roles.cache.has(id)).sort(),[...access.desired_role_ids].sort(),'Approved member managed roles do not match the database');
+      assert.equal(observed.nickname,nick.rsn,'Approved member nickname does not match the database');
+      approved++;
+    }
+    assert(approved>0,'No approved configured member could be verified');
+    console.log('Registered roles and selected nicknames verified for '+approved+' staging member(s).');
+  }
   if(verifyOnly){
     console.log('Read-only verification of existing checkpoint. No spins, sends, edits or database writes.');
     await check("SELECT count(*)=1 AS value FROM clan_internal.competition_delivery_receipts WHERE announcement_id=$1 AND outcome='delivered'",[announcement]);
@@ -65,6 +90,7 @@ async function main(){
       JOIN clan_internal.publication_receipts r ON r.operation_id=i.operation_id
       WHERE i.board_job_id=ANY($1::uuid[]) AND r.outcome IN('delivered','unchanged')`,[[fixed(620),fixed(621),fixed(622),fixed(623)]]);
     console.log('1/4 and 2/4: prior competition and board receipts confirmed.');
+    await verifyExistingAccess();
     console.log('3/4: fresh Discord message verification');
     await verifyWheelAndWom();return;
   }
@@ -146,4 +172,4 @@ async function main(){
   await verifyWheelAndWom();
  }finally{clearTimeout(readyTimer);client.destroy();if(verifyOnly)await db.query('ROLLBACK').catch(()=>{});await db.end();}
 }
-main().catch(e=>{console.error('Interactive checkpoint blocked:',e.code||e.name||'unknown');if(e.code==='ERR_ASSERTION')console.error(e.message);console.error('Inspect the last checkpoint line. No automatic retry of uncertain Discord delivery.');process.exitCode=1;});
+main().catch(e=>{console.error('Interactive checkpoint blocked:',e.code||e.name||'unknown');if(e.phase)console.error('Verification phase:',e.phase,e.message);else if(e.code==='ERR_ASSERTION')console.error(e.message);console.error('Inspect the last checkpoint line. No automatic retry of uncertain Discord delivery.');process.exitCode=1;});
