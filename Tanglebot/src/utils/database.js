@@ -2,6 +2,7 @@ const fs = require('fs');
 const path = require('path');
 const { Pool } = require('pg');
 const { databaseConfigured } = require('./commandAvailability');
+const { assertLegacyMigrationsAllowed } = require('./sharedDatabaseContract');
 
 const MIGRATIONS_DIR = path.join(__dirname, '..', '..', 'migrations');
 const MIGRATION_FILE = /^\d{3}_.+\.sql$/;
@@ -43,7 +44,9 @@ async function withTransaction(fn, db = getPool()) {
 
 // Applies every migrations/NNN_name.sql not yet in schema_migrations, in name order, each in its
 // own transaction. Throws (naming the file) if one fails; later files are not run.
-async function runMigrations({ db = getPool(), dir = MIGRATIONS_DIR, log = console.log } = {}) {
+async function runMigrations({ db, dir = MIGRATIONS_DIR, log = console.log } = {}) {
+  assertLegacyMigrationsAllowed();
+  db ??= getPool();
   try {
     await db.query(
       'create table if not exists schema_migrations (name text primary key, applied_at timestamptz not null default now())'
@@ -82,3 +85,4 @@ async function runMigrations({ db = getPool(), dir = MIGRATIONS_DIR, log = conso
 }
 
 module.exports = { getPool, withTransaction, runMigrations, MIGRATIONS_DIR, MIGRATION_FILE };
+

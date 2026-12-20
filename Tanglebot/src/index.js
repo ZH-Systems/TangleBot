@@ -1,4 +1,8 @@
 require('dotenv').config({ quiet: true });
+const { databaseMode } = require('./utils/sharedDatabaseContract');
+// Shared mode is deliberately unavailable until all domain adapters and grants pass staging.
+// Fail before loading Discord clients, opening a database connection or sending startup alerts.
+if (databaseMode() === 'shared') throw new Error('Shared database mode is not activated; staging contract only');
 const { Client, GatewayIntentBits, Collection, Partials } = require('discord.js');
 const { loadCommands } = require('./handlers/commandHandler');
 const { loadEvents } = require('./handlers/eventHandler');
@@ -65,3 +69,4 @@ main().catch((err) => {
   console.error('[Bot] Startup failed:', err);
   process.exit(1);
 });
+

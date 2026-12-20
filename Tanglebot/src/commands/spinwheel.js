@@ -389,3 +389,8 @@ module.exports = {
     }
   },
 };
+
+// Event wheel delivery reuses this renderer with the committed slice index.
+module.exports.createSpinGif = createSpinGif;
+module.exports.GIF_TOTAL_MS = GIF_TOTAL_MS;
+
