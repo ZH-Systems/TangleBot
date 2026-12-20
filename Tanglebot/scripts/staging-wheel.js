@@ -45,8 +45,8 @@ async function main() {
     if (c.discord?.enabled === true) {
       if (typeof c.discord.token !== 'string' || !c.discord.token || !c.discord.guildId || !Array.isArray(c.discord.channelIds) ||
           c.discord.confirmIsolatedTestGuild !== true) throw Error('Dedicated test bot and explicit isolated guild required');
-      const { Client, GatewayIntentBits, Events } = require('discord.js');
-      client = new Client({intents:[GatewayIntentBits.Guilds]});
+      const { Client, GatewayIntentBits, Events, Partials } = require('discord.js');
+      client = new Client({intents:[GatewayIntentBits.Guilds,GatewayIntentBits.DirectMessages],partials:[Partials.Channel]});
       // Only this dedicated staging client is logged in; no commands, event
       // handlers, migration runner or production startup alert are loaded.
       const ready = new Promise((resolve,reject)=>{
@@ -88,8 +88,8 @@ async function main() {
             const {createStagedEnrollment}=require('../src/utils/stagedEnrollment');
             const {createStagedOnboardingHandler}=require('../src/utils/stagedOnboardingInteraction');
             enrollment=createStagedEnrollment({db,roleTransport,client,guildId:c.discord.guildId,channelId:e.channelId,actors});
-            const onboard=createStagedOnboardingHandler({runtime,guildId:c.discord.guildId,actors});
-            client.on(Events.InteractionCreate,i=>{if(i.channelId!==e.channelId||!allowedChannel(i))return;void onboard(i).catch(()=>console.error('Staged enrollment interaction blocked.'));});
+            const onboard=createStagedOnboardingHandler({runtime,guildId:c.discord.guildId,actors,authorizeDm:enrollment.authorizeDm});
+            client.on(Events.InteractionCreate,i=>{if(i.guildId!=null&&(i.channelId!==e.channelId||!allowedChannel(i)))return;void onboard(i).catch(()=>console.error('Staged enrollment interaction blocked.'));});
             if(resendId){
               const subject=actors.find(a=>a.discordId===resendId);
               if(!subject)throw Error('Resend subject not allowlisted');

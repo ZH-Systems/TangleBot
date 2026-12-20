@@ -25,11 +25,12 @@ function view(status){
  const rows=[];for(let i=0;i<buttons.length;i+=5)rows.push({type:1,components:buttons.slice(i,i+5)});
  return {content:text.join('\n').slice(0,1950),components:rows,allowedMentions:{parse:[]}};
 }
-function createStagedOnboardingHandler({runtime,guildId,actors}){
+function createStagedOnboardingHandler({runtime,guildId,actors,authorizeDm=async()=>false}){
  const allowed=new Map(actors.filter(a=>a.guildId===guildId&&a.userId===null).map(a=>[a.discordId,a]));
  return async i=>{
-  if(i.guildId!==guildId||!allowed.has(i.user?.id)||typeof i.customId!=='string'||!i.customId.startsWith(prefix))return false;
+  if(!allowed.has(i.user?.id)||typeof i.customId!=='string'||!i.customId.startsWith(prefix))return false;
   const a=allowed.get(i.user.id),action=i.customId.slice(prefix.length);
+  if(i.guildId!==guildId&&(i.guildId!=null||!await authorizeDm(i,a)))return false;
   if(i.isButton?.()&&(action==='start-self'||action==='start:'+a.discordId)){
    await i.showModal({title:'Register your RuneScape accounts',custom_id:prefix+'intake',components:[
     {type:1,components:[{type:4,custom_id:'main',label:'Primary RSN',style:1,required:true,min_length:1,max_length:12}]},
@@ -38,7 +39,7 @@ function createStagedOnboardingHandler({runtime,guildId,actors}){
   }
   if(action.startsWith('start:'))return false;
   if(!i.isButton?.()&&!(i.isModalSubmit?.()&&action==='intake'))return false;
-  await i.deferReply({flags:64});
+  await i.deferReply(i.guildId==null?{}:{flags:64});
   try{
    const invoke=(name,input={})=>runtime.invoke(a,name,input);
    const op=operationId(i.id,action);

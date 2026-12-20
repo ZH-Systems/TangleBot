@@ -6,9 +6,9 @@ function opId(...parts){
  b[6]=(b[6]&15)|64;b[8]=(b[8]&63)|128;
  const s=b.toString('hex');return [s.slice(0,8),s.slice(8,12),s.slice(12,16),s.slice(16,20),s.slice(20)].join('-');
 }
-function enrollmentPrompt(discordId){
- return {content:`<@${discordId}> Welcome! Registration is required before joining clan events. Click **Start registration** to enter your RuneScape accounts.`,
-  allowedMentions:{parse:[],users:[discordId]},components:[{type:1,components:[{type:2,style:1,label:'Start registration',custom_id:'staging-onboard:start:'+discordId}]}]};
+function enrollmentPrompt(discordId,{direct=false}={}){
+ return {content:`${direct?"":"<@"+discordId+"> "}Welcome! Registration is required before joining clan events. Click **Start registration** to enter your RuneScape accounts.`,
+  allowedMentions:direct?{parse:[]}:{parse:[],users:[discordId]},components:[{type:1,components:[{type:2,style:1,label:'Start registration',custom_id:'staging-onboard:start:'+discordId}]}]};
 }
 function createStagedEnrollment({db,roleTransport,client,guildId,channelId,actors}){
  if(!db?.query||roleTransport?.isolatedTestGuild!==true||!snowflake(guildId)||!snowflake(channelId)||
@@ -36,19 +36,27 @@ function createStagedEnrollment({db,roleTransport,client,guildId,channelId,actor
   const observed=await roleTransport.getMember(guildId,a.discordId);
   if(observed?.guildId!==guildId||observed.userId!==a.discordId||!observed.roleIds?.includes(role)||
      plan.managed_role_ids.filter(id=>observed.roleIds.includes(id)).length!==1)return 'not_ready';
-  const channel=await client.channels.fetch(channelId);
-  if(channel?.id!==channelId||channel.guildId!==guildId||!channel.send)throw Error('Wrong enrollment destination');
-  const intent=await call('SELECT clan_internal.stage_begin_enrollment_prompt($1,$2,$3) AS value',[p.requirement,guildId,channelId]);
+  if(await call('SELECT EXISTS(SELECT 1 FROM clan_internal.enrollment_dm_prompt_intents WHERE requirement_id=$1) AS value',[p.requirement]))return 'not_claimed';
+  const user=await client.users.fetch(a.discordId,{force:true});
+  if(user?.id!==a.discordId||user.bot)throw Error('Wrong enrollment user');
+  const channel=await user.createDM();
+  if(!snowflake(channel?.id)||channel.recipientId!==a.discordId||channel.type!==1||!channel.send)throw Error('Wrong enrollment DM destination');
+  const intent=await call('SELECT clan_internal.stage_begin_enrollment_dm($1,$2,$3,$4) AS value',[p.requirement,guildId,a.discordId,channel.id]);
   if(!intent)return 'not_claimed';
   let outcome='unknown',messageId=null;
   try{
-   const sent=await channel.send(enrollmentPrompt(a.discordId));
+   const sent=await channel.send(enrollmentPrompt(a.discordId,{direct:true}));
    if(snowflake(sent?.id)){outcome='sent';messageId=sent.id;}
   }catch(e){console.warn('Staging enrollment send failed:',/^\d{5}$/.test(String(e?.code))?String(e.code):'provider_uncertain');/* A committed intent is never automatically resent. */}
-  await call('SELECT clan_internal.stage_finish_enrollment_prompt($1,$2,$3) AS value',[intent,outcome,messageId]);
+  await call('SELECT clan_internal.stage_finish_enrollment_dm($1,$2,$3) AS value',[intent,outcome,messageId]);
   return outcome;
  }
- return {async prepareAll(){await guard();const prepared=[];for(const a of actors){try{const p=await prepare(a);if(p)prepared.push(p);}catch{/* A not-yet-joined or inaccessible member is not provisioned. */}}return prepared;},
+ return {async authorizeDm(i,a){
+   if(i.guildId!=null||!actors.includes(a)||i.user?.id!==a.discordId||!snowflake(i.channelId))return false;
+   if(await call('SELECT clan_internal.stage_enrollment_dm_allowed($1,$2,$3,$4) AS value',[a.clanId,guildId,a.discordId,i.channelId])!==true)return false;
+   const m=await roleTransport.getMember(guildId,a.discordId);
+   return m?.guildId===guildId&&m.userId===a.discordId;
+  },async prepareAll(){await guard();const prepared=[];for(const a of actors){try{const p=await prepare(a);if(p)prepared.push(p);}catch{/* A not-yet-joined or inaccessible member is not provisioned. */}}return prepared;},
    async notifyAll(prepared){await guard();const states=[];for(const p of prepared){if(!actors.includes(p.actor))throw Error('Unapproved enrollment subject');try{states.push(await notify(p));}catch{states.push('review');}}return states;}};
 }
 module.exports={createStagedEnrollment,opId,enrollmentPrompt};
