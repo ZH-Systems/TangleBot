@@ -20,7 +20,7 @@ function operationId(interactionId,action){
 }
 function statusText(r){
   const lines=['**Staging registration**',`Status: ${r.readiness}`,`Requirements: ${r.campaign.requirements_text}`,`Digest: ${r.campaign.content_digest}`];
-  for(const c of r.candidates.slice(0,8))lines.push(`${c.desired_primary?'Main':'Alt'}: ${c.submitted_rsn} | ${c.verification_state||c.status} | ${c.id}`);
+  for(const c of r.candidates.slice(0,8))lines.push(`${c.desired_primary?'Main':'Alt'}: ${c.submitted_rsn} | ${c.verification_state||(c.latest_observation==='not_found'?'Not found on WOM; check spelling':c.latest_observation==='retryable'?'WOM unavailable; retry later':c.status)} | ${c.id}`);
   if(r.candidates.length>8)lines.push('Additional candidates are available in the staging website.');
   return lines.join('\n').slice(0,1950);
 }
@@ -83,6 +83,8 @@ function createStagedRegistrationHandler({runtime,guildId,actors,logger=console}
       content=action==='registration.status'||action==='registration.intake'?statusText(r):
         action==='nickname.options'?(r.options.length?'**Choose your Discord nickname**\nSelect one of your verified RuneScape accounts below. The primary RSN is the default.':'No verified nickname options available.'):
         action==='nickname.select'?'Nickname preference saved. Discord delivery will follow after verification.':
+        action==='registration.lookup'&&r.state==='not_found'?'Account not found on WOM. Check spelling or edit the RSN.':
+        action==='registration.lookup'&&['retryable','retry_wait'].includes(r.state)?'WOM unavailable or rate limited. Retry later.':
         'Staging operation: '+(typeof r==='string'?r:JSON.stringify(r))+'\nUse /staging-register status to refresh.';
       if(action==='nickname.options'&&r.options.length)components=[{type:1,components:[{type:3,custom_id:'staging-nickname:'+r.version,placeholder:'Choose a verified RSN',min_values:1,max_values:1,options:r.options.slice(0,25).map(o=>({label:o.rsn,value:o.account_id,description:o.is_primary?'Primary RSN':'Alternate RSN'}))}]}];
     }catch(error){

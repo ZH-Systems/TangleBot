@@ -90,4 +90,34 @@ function createReadOnlyWomProvider({fetchFn=fetch,groupIds=[],competitionIds=[],
     },
   };
 }
-module.exports={createFixtureWomProvider,createReadOnlyWomProvider};
+// Only the explicitly selected live test RSNs may enter the synthetic group's
+// membership snapshot. The full live roster is never written to staging.
+// Existing synthetic participants and competition scenarios remain isolated.
+function createRegistrationReadOnlyWomProvider({fixtures,registrationReadOnly,fetchFn,now}){
+ const {groupId,memberRsns,fixtureGroupId}=registrationReadOnly||{};
+ if(!positive(groupId)||!positive(fixtureGroupId)||groupId===fixtureGroupId||
+  !Array.isArray(memberRsns)||!memberRsns.length||memberRsns.length>20||!memberRsns.every(rsn)||
+  new Set(memberRsns.map(normalize)).size!==memberRsns.length)throw Error('Explicit live registration WOM scope required');
+ const fixture=createFixtureWomProvider(fixtures),live=createReadOnlyWomProvider({groupIds:[groupId],fetchFn,now});
+ const selected=new Set(memberRsns.map(normalize));
+ const unavailable=()=>({complete:false,members:[]});
+ return {
+  fixtureOnly:false,registrationReadOnly:true,
+  lookup:name=>live.lookup(name),
+  competition:comp=>fixture.competition(comp),
+  async membership(group){
+   if(String(group)!==fixtureGroupId)throw Error('Unexpected synthetic registration group');
+   const seed=await fixture.membership(group);
+   if(seed.complete!==true||!Array.isArray(seed.members))return unavailable();
+   const observed=await live.membership(groupId);
+   if(!observed.complete)return unavailable();
+   const matches=observed.members.filter(m=>selected.has(normalize(m.rsn)));
+   const combined=[...seed.members,...matches];
+   if(combined.some(m=>!positive(m.womId)||!rsn(m.rsn))||
+     new Set(combined.map(m=>m.womId)).size!==combined.length||
+     new Set(combined.map(m=>normalize(m.rsn))).size!==combined.length)return unavailable();
+   return {complete:true,members:combined};
+  }
+ };
+}
+module.exports={createFixtureWomProvider,createReadOnlyWomProvider,createRegistrationReadOnlyWomProvider};

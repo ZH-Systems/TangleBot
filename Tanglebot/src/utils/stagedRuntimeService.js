@@ -57,12 +57,13 @@ function createStagedRuntime({db,wom}) {
   async function status(a) {
     const v=await campaign(a),m=await member(a,false),r=m?await reg(a,m,v):null;
     const rows=r?(await query(`SELECT c.id,c.submitted_rsn,c.desired_primary,c.status,a.display_name AS canonical_name,
-      ra.verification_state, (SELECT o.disposition FROM clan_internal.registration_wom_observations o WHERE o.candidate_id=c.id ORDER BY o.recorded_at DESC,o.attempt_id DESC LIMIT 1) AS latest_observation
+      ra.verification_state, (SELECT o.disposition FROM clan_internal.registration_wom_observations o WHERE o.candidate_id=c.id AND o.lookup_revision=c.lookup_revision ORDER BY o.recorded_at DESC,o.attempt_id DESC LIMIT 1) AS latest_observation
       FROM clan_internal.registration_candidates c LEFT JOIN public.osrs_accounts a ON a.id=c.osrs_account_id
       LEFT JOIN clan_internal.registration_accounts ra ON ra.registration_id=c.registration_id AND ra.osrs_account_id=c.osrs_account_id
       WHERE c.registration_id=$1::uuid AND c.status<>'withdrawn' ORDER BY c.desired_primary DESC,c.created_at,c.id`,[r.id])).rows:[];
     const readiness=r&&r.status==='draft'?await call('SELECT clan_internal.registration_draft_readiness($1::uuid,$2::uuid,$3::text) AS value',[r.id,m,a.discordId]):r?.status??'not_started';
-    return {campaign:v,registration:r,memberId:m,candidates:rows,readiness};
+    const canComplete=r?.status==='draft'&&['primary_projection_required','ready_for_future_finalization'].includes(readiness);
+    return {campaign:v,registration:r,memberId:m,candidates:rows,readiness,canComplete,lookupMode:wom.fixtureOnly?'fixture':'read-only'};
   }
   const id=validId, text=reason, gp=exactInt;
   const acts={

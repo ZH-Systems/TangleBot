@@ -81,3 +81,17 @@ test('manual resend checks permissions, searches for original and records just o
  existing=false;assert.equal((await resendEnrollment(args)).state,'sent');assert.equal(sends,1);
  assert.equal((await resendEnrollment(args)).state,'already_attempted');assert.equal(sends,1);
 });
+
+test('unresolved primary displays missing and retryable outcomes, permits editing and hides complete',async()=>{
+ const status={registration:{status:'draft',accepted_requirements_version:'v1'},readiness:'main_unresolved',canComplete:false,lookupMode:'read-only',campaign:{requirements_text:'Requirements',content_digest:'a'.repeat(64)},candidates:[
+ {id:'missing',submitted_rsn:'Wrong Name',desired_primary:true,status:'pending',latest_observation:'not_found'},
+ {id:'retry',submitted_rsn:'Other Name',status:'pending',latest_observation:'retryable'}]};
+ const rendered=view(status),buttons=rendered.components.flatMap(row=>row.components);
+ assert.match(rendered.content,/Not found on WOM/);assert.match(rendered.content,/Retry later/);
+ assert(buttons.some(b=>b.label==='Edit account names'));assert(!buttons.some(b=>b.label==='Complete registration'));
+ const calls=[];const h=createStagedOnboardingHandler({runtime:{invoke:async(a,action)=>{calls.push(action);return status;}},guildId:a.guildId,actors:[a]});
+ await h({guildId:a.guildId,user:{id:a.discordId},id:'123456789012346113',isButton:()=>true,customId:'staging-onboard:complete',deferReply:async()=>{},editReply:async()=>{}});
+ assert.deepEqual(calls,['registration.status']);
+ const ready={...status,readiness:'primary_projection_required',canComplete:true,candidates:[{...status.candidates[0],status:'resolved',verification_state:'verified'}]};
+ assert(view(ready).components.flatMap(r=>r.components).some(b=>b.label==='Complete registration'));
+});

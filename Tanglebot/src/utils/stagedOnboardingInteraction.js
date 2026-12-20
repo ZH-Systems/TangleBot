@@ -1,26 +1,45 @@
 'use strict';
 const {operationId}=require('./stagedRegistrationCommand');
 const prefix='staging-onboard:';
+const candidateMessage=c=>{
+ if(c.verification_state==='verified')return 'Ownership verified';
+ if(c.status==='review')return 'Waiting for staff to review the WOM identity';
+ if(c.status==='resolved')return c.verification_state==='review'?'Waiting for staff ownership approval':'Confirm this account';
+ if(c.latest_observation==='not_found')return 'Not found on WOM. Check the spelling or enter a different RSN.';
+ if(c.latest_observation==='retryable')return 'WOM unavailable or rate limited. Retry later.';
+ return 'Waiting for WOM lookup';
+};
+const readinessMessage={
+ main_unresolved:'Resolve the primary RSN before completing registration.',
+ main_unverified:'Confirm the primary RSN and wait for staff ownership approval.',
+ requirements_not_accepted:'Read and explicitly accept the requirements.',
+ unavailable:'Read and explicitly accept the requirements to continue.',
+ primary_projection_required:'Primary ownership approved. You can complete registration.',
+ ready_for_future_finalization:'Ready to complete registration.',
+ complete:'Registration saved. Access is granted after current clan membership is verified.'
+};
 const button=(label,id,style=2)=>({type:2,style,label,custom_id:prefix+id});
 function view(status){
  const r=status.registration;
- const text=['**Registration**',`Status: ${status.readiness}`];
+ const text=['**Registration**',readinessMessage[status.readiness]||`Status: ${status.readiness}`];
  const buttons=[];
  if(!r){buttons.push(button('Enter RSNs','start-self',1));}
  else if(r.status!=='complete'){
   for(const c of status.candidates){
-   text.push(`${c.desired_primary?'Primary':'Alternate'}: ${c.submitted_rsn} | ${c.verification_state||c.status}`);
+   text.push(`${c.desired_primary?'Primary':'Alternate'}: ${c.submitted_rsn} | ${candidateMessage(c)}`);
    if(c.status==='pending')buttons.push(button('Look up '+c.submitted_rsn,'lookup:'+c.id));
-   if(c.status==='resolved'&&c.canonical_name&&c.verification_state!=='verified')buttons.push(button('Confirm '+c.canonical_name,'confirm:'+c.id,1));
+   if(c.status==='resolved'&&c.canonical_name&&!['verified','review'].includes(c.verification_state))buttons.push(button('Confirm '+c.canonical_name,'confirm:'+c.id,1));
   }
+  if(status.candidates.length&&status.candidates.every(c=>c.status==='pending'))buttons.push(button('Edit account names','start-self'));
+  const needsConsent=!r.accepted_requirements_version||['requirements_not_accepted','unavailable'].includes(status.readiness);
   const requirements=status.campaign.requirements_text;
-  if(!r.accepted_requirements_version&&typeof requirements==='string'&&requirements.length<=1100){
+  if(needsConsent&&typeof requirements==='string'&&requirements.length<=1100){
    text.push('', '**Requirements**',requirements);
    buttons.push(button('Accept requirements','accept:'+status.campaign.content_digest,1));
-  }else if(!r.accepted_requirements_version)text.push('Read and accept the full requirements in the staging website.');
-  if(r.accepted_requirements_version)buttons.push(button('Complete registration','complete',3));
+  }else if(needsConsent)text.push('Read and accept the full requirements in the staging website.');
+  if(status.canComplete===true)buttons.push(button('Complete registration','complete',3));
  }
- text.push('If staff review is required, wait for approval and refresh.');
+ if(status.lookupMode==='fixture')text.push('This staging session uses fictional WOM accounts.');
  buttons.push(button('Refresh status','refresh'));
  const rows=[];for(let i=0;i<buttons.length;i+=5)rows.push({type:1,components:buttons.slice(i,i+5)});
  return {content:text.join('\n').slice(0,1950),components:rows,allowedMentions:{parse:[]}};
@@ -52,10 +71,18 @@ function createStagedOnboardingHandler({runtime,guildId,actors,authorizeDm=async
     if(!c?.canonical_name)throw Error('Candidate not resolved');
     await invoke('registration.confirm',{operationId:op,candidateId,name:c.canonical_name});
    }else if(action.startsWith('accept:'))await invoke('registration.accept',{operationId:op,contentDigest:action.slice(7),accepted:true});
-   else if(action==='complete')await invoke('registration.complete',{operationId:op});
+   else if(action==='complete'){
+    const current=await invoke('registration.status');
+    if(current.canComplete!==true){await i.editReply(view(current));return true;}
+    await invoke('registration.complete',{operationId:op});
+   }
    else if(action!=='refresh')throw Error('Unknown enrollment action');
    await i.editReply(view(await invoke('registration.status')));
-  }catch{await i.editReply({content:'Registration could not advance. Refresh your status or ask staging staff for review.',components:[{type:1,components:[button('Refresh status','refresh')]}],allowedMentions:{parse:[]}});}
+  }catch(error){
+   console.warn('[Staging onboarding]',{action:action.split(':')[0],code:/^[A-Z0-9]{5}$/.test(String(error?.code))?error.code:'local'});
+   try{const current=view(await runtime.invoke(a,'registration.status',{}));await i.editReply({...current,content:('Registration could not advance. Check the current status below.\n'+current.content).slice(0,1950)});}
+   catch{await i.editReply({content:'Registration could not advance. Refresh your status or ask staging staff for review.',components:[{type:1,components:[button('Refresh status','refresh')]}],allowedMentions:{parse:[]}});}
+  }
   return true;
  };
 }

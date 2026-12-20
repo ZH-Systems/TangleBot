@@ -113,3 +113,22 @@ test('nickname delivery observes, fences and audits only a verified registered s
  roles=['reg'];store.begin=async()=>{desired={...p,rsn:'Stage Alt'};return true;};
  assert.equal(await runStagedNicknameDelivery({store,transport,subject:actor}),'cancelled');assert.equal(writes,1);
 });
+
+test('live registration is GET-only, projects only selected real group members and keeps synthetic competition fixtures',async()=>{
+ const {createRegistrationReadOnlyWomProvider}=require('../src/utils/stagedWomProvider');
+ const calls=[];let down=false;
+ const fixtures={players:{'stage name':{status:'observed',womId:'999',displayName:'Stage Name'}},memberships:{'987654900':{complete:true,members:[{womId:'999',rsn:'Stage Name'}]}},competitions:{'8':{complete:true,results:[]}}};
+ const provider=createRegistrationReadOnlyWomProvider({fixtures,registrationReadOnly:{fixtureGroupId:'987654900',groupId:'12447',memberRsns:['Rune One']},fetchFn:async(url,opts)=>{
+  calls.push(url);assert.equal(opts.method,'GET');assert.equal(opts.redirect,'error');
+  if(url.endsWith('/groups/12447'))return down?new Response('',{status:503}):new Response(JSON.stringify({id:12447,memberCount:2,memberships:[{playerId:4,player:{id:4,displayName:'Rune One'}},{playerId:5,player:{id:5,displayName:'Other Rune'}}]}));
+  if(url.endsWith('/players/Rune%20One'))return new Response(JSON.stringify({id:4,username:'rune one',displayName:'Rune One',status:'active'}));
+  return new Response('',{status:404});
+ }});
+ assert.deepEqual(await provider.lookup('Rune One'),{status:'observed',womId:'4',displayName:'Rune One'});
+ assert.deepEqual(await provider.lookup('Stage Name'),{status:'not_found'});
+ assert.deepEqual(await provider.membership('987654900'),{complete:true,members:[{womId:'999',rsn:'Stage Name'},{womId:'4',rsn:'Rune One'}]});
+ assert.deepEqual(await provider.competition('8'),{complete:true,results:[]});
+ assert.equal(calls.length,3);
+ await assert.rejects(provider.membership('12447'));
+ down=true;assert.deepEqual(await provider.membership('987654900'),{complete:false,members:[]});
+});

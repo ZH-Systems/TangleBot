@@ -32,12 +32,18 @@ async function main() {
     let wom, roleTransport, nicknameSubjects=[];
     if (c.runtime?.enabled === true) {
       const {createStagedRuntime}=require('../src/utils/stagedRuntimeService');
-      const {createFixtureWomProvider,createReadOnlyWomProvider}=require('../src/utils/stagedWomProvider');
+      const {createFixtureWomProvider,createReadOnlyWomProvider,createRegistrationReadOnlyWomProvider}=require('../src/utils/stagedWomProvider');
       const {listenStagedRuntimeHttp}=require('../src/utils/stagedRuntimeHttp');
       if (!Array.isArray(c.runtime.personas)||!c.runtime.personas.length||!Array.isArray(c.runtime.clanIds)||
           !c.runtime.personas.every(p=>c.runtime.clanIds.includes(p.actor?.clanId))) throw Error('Runtime persona scope required');
       if (c.runtime.wom?.mode==='read-only') wom=createReadOnlyWomProvider(c.runtime.wom);
-      else if (c.runtime.wom?.mode==='fixture') wom=createFixtureWomProvider(c.runtime.wom.fixtures);
+      else if (c.runtime.wom?.mode==='fixture') {
+        if(c.runtime.wom.registrationReadOnly){
+          if(c.db.port!==55890||c.db.database!=='tangle_rollout_staging_smoke'||c.runtime.wom.registrationReadOnly.fixtureGroupId!=='987654900')throw Error('Dedicated interactive registration staging required');
+          wom=createRegistrationReadOnlyWomProvider(c.runtime.wom);
+          console.log('WOM registration: live GET only; membership restricted to explicitly selected test RSNs; competitions synthetic.');
+        }else wom=createFixtureWomProvider(c.runtime.wom.fixtures);
+      }
       else throw Error('Explicit WOM mode required');
       runtime=createStagedRuntime({db,wom});
       runtimeServer=await listenStagedRuntimeHttp({runtime,personas:c.runtime.personas,origin:c.runtime.origin},55892);
