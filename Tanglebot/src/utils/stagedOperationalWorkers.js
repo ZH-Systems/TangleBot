@@ -74,8 +74,10 @@ function createOperationalWorkers({db,wom,clanIds,roleTransport=null,roleMode='f
   let running=false;
   return{pollClan:clan=>{if(!clanIds.includes(clan))throw Error('Clan outside scope');return pollClan(clan);},finalCompetitions,deliverRoles,deliverNicknames,
     async tick(){if(running)return {state:'already_running'};running=true;try{
+      const roles=await deliverRoles(),nicknames=await deliverNicknames();
       const membership=[];for(const clan of clanIds){try{membership.push(await pollClan(clan));}catch{membership.push('review');}}
-      return {membership,competitions:await finalCompetitions(),roles:await deliverRoles(),nicknames:await deliverNicknames()};
+      const resumedRoles=await deliverRoles(),resumedNicknames=await deliverNicknames();
+      return {membership,competitions:await finalCompetitions(),roles:{attempted:roles.attempted+resumedRoles.attempted},nicknames:{attempted:nicknames.attempted+resumedNicknames.attempted}};
     }finally{running=false;}}};
 }
 module.exports={createOperationalWorkers};

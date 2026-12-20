@@ -10,7 +10,7 @@ function enrollmentPrompt(discordId,{direct=false}={}){
  return {content:`${direct?"":"<@"+discordId+"> "}Welcome! Registration is required before joining clan events. Click **Start registration** to enter your RuneScape accounts.`,
   allowedMentions:direct?{parse:[]}:{parse:[],users:[discordId]},components:[{type:1,components:[{type:2,style:1,label:'Start registration',custom_id:'staging-onboard:start:'+discordId}]}]};
 }
-function createStagedEnrollment({db,roleTransport,client,guildId,channelId,actors}){
+function createStagedEnrollment({db,roleTransport,client,guildId,channelId,actors,renderPrompt=null}){
  if(!db?.query||roleTransport?.isolatedTestGuild!==true||!snowflake(guildId)||!snowflake(channelId)||
     !Array.isArray(actors)||!actors.length||!actors.every(a=>a.guildId===guildId&&a.userId===null&&snowflake(a.discordId)))throw Error('Explicit isolated enrollment scope required');
  const call=async(sql,args=[])=>(await db.query(sql,args)).rows[0]?.value??null;
@@ -45,7 +45,7 @@ function createStagedEnrollment({db,roleTransport,client,guildId,channelId,actor
   if(!intent)return 'not_claimed';
   let outcome='unknown',messageId=null;
   try{
-   const sent=await channel.send(enrollmentPrompt(a.discordId,{direct:true}));
+   const sent=await channel.send(renderPrompt?await renderPrompt(a):enrollmentPrompt(a.discordId,{direct:true}));
    if(snowflake(sent?.id)){outcome='sent';messageId=sent.id;}
   }catch(e){console.warn('Staging enrollment send failed:',/^\d{5}$/.test(String(e?.code))?String(e.code):'provider_uncertain');/* A committed intent is never automatically resent. */}
   await call('SELECT clan_internal.stage_finish_enrollment_dm($1,$2,$3) AS value',[intent,outcome,messageId]);

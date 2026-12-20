@@ -16,7 +16,7 @@ async function main() {
       c.http?.port !== 55891) throw Error('Only explicitly configured disposable local PostgreSQL is supported');
   const db = new PgClient({host:c.db.host,port:c.db.port,database:c.db.database,user:c.db.user,password:c.db.password,ssl:false,connectionTimeoutMillis:3000,query_timeout:10000});
   await db.connect();
-  let server, runtimeServer, client, stopping = false, timer, runtimeTimer, workers, runtime, publication, enrollment;
+  let server, runtimeServer, client, stopping = false, timer, runtimeTimer, workers, runtime, publication, enrollment, bundle;
   const cleanup = async () => {
     stopping = true; clearTimeout(timer); clearTimeout(runtimeTimer);
     if (client) client.destroy();
@@ -93,9 +93,12 @@ async function main() {
             if(actors.length!==e.userIds.length)throw Error('Invalid enrollment actors');
             const {createStagedEnrollment}=require('../src/utils/stagedEnrollment');
             const {createStagedOnboardingHandler}=require('../src/utils/stagedOnboardingInteraction');
-            enrollment=createStagedEnrollment({db,roleTransport,client,guildId:c.discord.guildId,channelId:e.channelId,actors});
+            const {createStagedRegistrationBundle}=require('../src/utils/stagedRegistrationBundle');
+            enrollment=createStagedEnrollment({db,roleTransport,client,guildId:c.discord.guildId,channelId:e.channelId,actors,renderPrompt:a=>bundle.render(a)});
+            bundle=createStagedRegistrationBundle({db,runtime,client,guildId:c.discord.guildId,actors,authorizeDm:enrollment.authorizeDm});
+            client.on(Events.InteractionCreate,i=>{void bundle.handle(i).catch(()=>console.error('Staged bundle interaction blocked.'));});
             const onboard=createStagedOnboardingHandler({runtime,guildId:c.discord.guildId,actors,authorizeDm:enrollment.authorizeDm});
-            client.on(Events.InteractionCreate,i=>{if(i.guildId!=null&&(i.channelId!==e.channelId||!allowedChannel(i)))return;void onboard(i).catch(()=>console.error('Staged enrollment interaction blocked.'));});
+            client.on(Events.InteractionCreate,i=>{if(i.guildId==null||i.channelId!==e.channelId||!allowedChannel(i))return;void onboard(i).catch(()=>console.error('Staged enrollment interaction blocked.'));});
             if(resendId){
               const subject=actors.find(a=>a.discordId===resendId);
               if(!subject)throw Error('Resend subject not allowlisted');
@@ -128,7 +131,7 @@ async function main() {
       workers=createOperationalWorkers({db,wom,clanIds:c.runtime.clanIds,roleTransport,roleMode:roleTransport?'isolated-test-guild':'fixture',nicknameSubjects});
       async function runtimeTick(){
         if(stopping)return;
-        try{const pending=enrollment?await enrollment.prepareAll():[];await workers.tick();if(enrollment&&pending.length)console.log('Staging enrollment:',await enrollment.notifyAll(pending));if(publication)console.log('Staging publications:',await publication.tick());}catch{console.error('Staged operational tick blocked.');}
+        try{const pending=enrollment?await enrollment.prepareAll():[];await workers.tick();if(enrollment&&pending.length)console.log('Staging enrollment:',await enrollment.notifyAll(pending));if(bundle)await bundle.refreshAll();if(publication)console.log('Staging publications:',await publication.tick());}catch{console.error('Staged operational tick blocked.');}
         finally{if(!stopping)runtimeTimer=setTimeout(runtimeTick,60000);}
       }
       if(c.runtime.workers===true)void runtimeTick();
