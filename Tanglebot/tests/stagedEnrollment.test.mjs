@@ -45,3 +45,29 @@ test('only targeted user can open modal; intake automatically resolves candidate
  assert(reply.components.flatMap(r=>r.components).some(b=>b.custom_id==='staging-onboard:accept:'+'a'.repeat(64)));
  assert(!reply.components.flatMap(r=>r.components).some(b=>b.custom_id==='staging-onboard:complete'));
 });
+
+test('manual resend checks permissions, searches for original and records just one explicit retry',async()=>{
+ const {resendEnrollment}=require('../src/utils/stagedEnrollmentResend');
+ const actor={...a,discordId:'123456789012346199',userId:'10000000-0000-4000-8000-000000000009'};
+ const row={id:'10000000-0000-4000-8000-000000000010',unregistered_role_id:reg,registered_role_id:registered,guest_role_id:guest};
+ let claimed=false,existing=false,permission=false,sends=0;
+ const db={query:async(sql,params)=>{
+  if(sql.includes('FROM clan_internal.enrollment_prompt_intents'))return {rows:[row]};
+  let value=true;
+  if(sql.includes('enrollment_manual_resend_intents'))value=claimed;
+  if(sql.includes('stage_begin_enrollment_resend')){value=row.id;claimed=true;}
+  if(sql.includes('stage_finish_enrollment_resend'))assert.deepEqual(params,[row.id,'sent','123456789012346111']);
+  return {rows:[{value}]};
+ }};
+ const bot='123456789012346999';
+ const client={user:{id:bot},guilds:{fetch:async()=>({id:a.guildId,members:{fetch:async({user})=>({id:user,guild:{id:a.guildId},user:{bot:user===bot},roles:{cache:new Map([[reg,true]])}})}})},
+ channels:{fetch:async()=>({id:channel,guildId:a.guildId,permissionsFor:()=>({has:()=>permission}),messages:{fetch:async()=>new Map(existing?[['x',{id:'123456789012346222',author:{id:bot},components:[{components:[{customId:'staging-onboard:start:'+a.discordId}]}]}]]:[])},
+ send:async()=>{sends++;return {id:'123456789012346111'};}})}};
+ const args={db,client,actor,subject:a,guildId:a.guildId,channelId:channel};
+ await assert.rejects(resendEnrollment(args),/Staging bot missing channel permissions/);
+ assert.equal(claimed,false);
+ permission=true;existing=true;
+ assert.equal((await resendEnrollment(args)).state,'existing_message');assert.equal(sends,0);
+ existing=false;assert.equal((await resendEnrollment(args)).state,'sent');assert.equal(sends,1);
+ assert.equal((await resendEnrollment(args)).state,'already_attempted');assert.equal(sends,1);
+});

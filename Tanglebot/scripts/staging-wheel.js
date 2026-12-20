@@ -6,7 +6,8 @@ const { Client: PgClient } = require('pg');
 const { createStagingWheelStore, createIsolatedDiscordWheelTransport, runStagingWheelTick } = require('../src/utils/eventWheelDelivery');
 const { listenStagingWheelHttp } = require('../src/utils/stagingWheelHttp');
 async function main() {
-  if (process.argv.length !== 3) throw Error('Usage: node scripts/staging-wheel.js private-local-config.json');
+  const resendId=process.argv.length===5&&process.argv[3]==='--resend-enrollment'&&/^\d{15,22}$/.test(process.argv[4])?process.argv[4]:null;
+  if (process.argv.length !== 3&&!resendId) throw Error('Usage: node scripts/staging-wheel.js private-local-config.json [--resend-enrollment discordId]');
   const c = JSON.parse(fs.readFileSync(process.argv[2],'utf8'));
   if (c.mode !== 'isolated-staging' || c.db?.host !== '127.0.0.1' ||
       !Number.isInteger(c.db.port) || c.db.port < 1024 || c.db.port > 65535 ||
@@ -89,6 +90,17 @@ async function main() {
             enrollment=createStagedEnrollment({db,roleTransport,client,guildId:c.discord.guildId,channelId:e.channelId,actors});
             const onboard=createStagedOnboardingHandler({runtime,guildId:c.discord.guildId,actors});
             client.on(Events.InteractionCreate,i=>{if(i.channelId!==e.channelId||!allowedChannel(i))return;void onboard(i).catch(()=>console.error('Staged enrollment interaction blocked.'));});
+            if(resendId){
+              const subject=actors.find(a=>a.discordId===resendId);
+              if(!subject)throw Error('Resend subject not allowlisted');
+              const {resendEnrollment}=require('../src/utils/stagedEnrollmentResend');
+              try{console.log('Manual enrollment resend:',await resendEnrollment({db,client,actor:c.actor,subject,guildId:c.discord.guildId,channelId:e.channelId}));}
+              catch(error){
+                const message=String(error?.message||'');
+                const safe=/^(Staging bot missing channel permissions:|Test user missing channel permissions:|Test user is not currently|Expected exactly one pending|Operator lacks)/.test(message)?message:null;
+                console.error('Manual enrollment resend blocked:',safe||(/^\d{5}$/.test(String(error?.code))?String(error.code):'local verification failed'));
+              }
+            }
           }
         }
       }
