@@ -38,29 +38,30 @@ function createStagedRegistrationBundle({db,runtime,client,guildId,actors,author
  }
  async function refresh(a,{force=false,lookup=true}={}){
   if(busy.has(a.discordId))return;busy.add(a.discordId);
+  let phase='receipt';
   try{
    const route=await receipt(a);if(!route||!await authorizeDm({guildId:null,channelId:route.channel_id,user:{id:a.discordId}},a))return;
-   let status=await runtime.invoke(a,'registration.status',{});
+   phase='registration_status';let status=await runtime.invoke(a,'registration.status',{});
    if(lookup&&status.bundle&&!status.bundle.decision&&status.registration?.status==='draft'){
     for(const c of status.candidates.filter(c=>c.status==='pending'&&c.latest_observation!=='not_found')){
      try{await runtime.invoke(a,'registration.lookup',{candidateId:c.id});}catch{/* Timed worker retries without generating messages. */}
     }
     status=await runtime.invoke(a,'registration.status',{});
    }
-   const payload=bundleView(status),key=JSON.stringify(payload);
+   phase='message_payload';const payload=bundleView(status),key=JSON.stringify(payload);
    if(!force&&cache.get(route.message_id)===key)return;
-   const user=await client.users.fetch(a.discordId,{force:true});
+   phase='dm_user';const user=await client.users.fetch(a.discordId,{force:true});
    if(user.id!==a.discordId||user.bot)throw Error('Wrong DM subject');
-   const channel=await user.createDM();
+   phase='dm_channel';const channel=await user.createDM();
    if(channel.id!==route.channel_id||channel.recipientId!==a.discordId||channel.type!==1)throw Error('Wrong DM channel');
-   const message=await channel.messages.fetch({message:route.message_id,force:true});
+   phase='dm_message';const message=await channel.messages.fetch({message:route.message_id,force:true});
    if(message.id!==route.message_id||message.author?.id!==client.user.id)throw Error('Wrong enrollment message');
-   await message.edit(payload);cache.set(route.message_id,key);
-  }finally{busy.delete(a.discordId);}
+   phase='dm_edit';await message.edit(payload);cache.set(route.message_id,key);
+  }catch(error){throw Object.assign(Error('DM update blocked'),{phase,code:error?.code});}finally{busy.delete(a.discordId);}
  }
  return {
   render:async a=>bundleView(await runtime.invoke(a,'registration.status',{})),
-  async refreshAll(){for(const a of actors){try{await refresh(a);}catch(e){console.warn('Staging bundle DM edit blocked:',/^\d{5}$/.test(String(e?.code))?e.code:'local');}}},
+  async refreshAll(){for(const a of actors){try{await refresh(a);}catch(e){console.warn('Staging bundle DM edit blocked:',e.phase||'local',/^[A-Z0-9]{5}$/.test(String(e?.code))?e.code:'local');}}},
   async handle(i){
    if(i.guildId!=null||!subjects.has(i.user?.id)||typeof i.customId!=='string'||!i.customId.startsWith(prefix))return false;
    const a=subjects.get(i.user.id),action=i.customId.slice(prefix.length),route=await receipt(a);

@@ -43,15 +43,15 @@ function createOperationalWorkers({db,wom,clanIds,roleTransport=null,roleMode='f
     }
     return {complete,waiting};
   }
-  async function deliverRoles(){
+  async function deliverRoles(onCompleted=()=>{}){
     await guard();
     if(!roleTransport)return {attempted:0};
-    const rows=(await query(`SELECT j.id FROM clan_internal.role_delivery_jobs j
+    const rows=(await query(`SELECT j.id,j.desired_state->>'discord_user_id' AS discord_user_id FROM clan_internal.role_delivery_jobs j
       WHERE j.clan_id=ANY($1::uuid[]) AND ((j.status IN('queued','retry') AND coalesce(j.next_attempt_at,clock_timestamp())<=clock_timestamp()) OR j.status='running') ORDER BY j.created_at,j.id LIMIT 20`,[clanIds])).rows;
-    let attempted=0;for(const row of rows){try{await runStagedRoleDelivery({mode:roleMode,jobId:row.id,store:roleStore,transport:roleTransport});attempted++;}catch{/* lease reconciliation owns uncertainty */}}
+    let attempted=0;for(const row of rows){try{const state=await runStagedRoleDelivery({mode:roleMode,jobId:row.id,store:roleStore,transport:roleTransport});attempted++;if(state==='complete')onCompleted(row.discord_user_id);}catch{/* lease reconciliation owns uncertainty */}}
     return {attempted};
   }
-  async function deliverNicknames(){
+  async function deliverNicknames(onlyDiscordIds=null){
     await guard();
     if(!roleTransport||!nicknameSubjects.length)return {attempted:0};
     const store={
@@ -61,7 +61,7 @@ function createOperationalWorkers({db,wom,clanIds,roleTransport=null,roleMode='f
     };
     let attempted=0;
     for(const s of nicknameSubjects){
-      if(!clanIds.includes(s.clanId))continue;
+      if(!clanIds.includes(s.clanId)||(onlyDiscordIds&&!onlyDiscordIds.has(s.discordId)))continue;
       try{
         const rows=(await query("SELECT id FROM public.clan_members WHERE discord_user_id=$1::text AND status='active'",[s.discordId])).rows;
         if(rows.length!==1)continue;
@@ -71,13 +71,28 @@ function createOperationalWorkers({db,wom,clanIds,roleTransport=null,roleMode='f
     }
     return {attempted};
   }
-  let running=false;
-  return{pollClan:clan=>{if(!clanIds.includes(clan))throw Error('Clan outside scope');return pollClan(clan);},finalCompetitions,deliverRoles,deliverNicknames,
-    async tick(){if(running)return {state:'already_running'};running=true;try{
-      const roles=await deliverRoles(),nicknames=await deliverNicknames();
+  let running=false,accessInFlight=null,lastNicknameSweep=0,requestedNicknameSweep=false;
+  // A separate, bounded lane handles Discord only. A slow or failed WOM
+  // request cannot delay newly queued role delivery.
+  function accessTick({allNicknames=false}={}){
+    requestedNicknameSweep=requestedNicknameSweep||allNicknames;
+    if(accessInFlight)return accessInFlight;
+    accessInFlight=(async()=>{
+      const completed=new Set();
+      const roles=await deliverRoles(id=>{if(id)completed.add(id);});
+      const sweep=requestedNicknameSweep||Date.now()-lastNicknameSweep>=60000;requestedNicknameSweep=false;
+      const nicknames=await deliverNicknames(sweep?null:completed);
+      if(sweep)lastNicknameSweep=Date.now();
+      return {roles,nicknames};
+    })().finally(()=>{accessInFlight=null;});
+    return accessInFlight;
+  }
+  return{pollClan:clan=>{if(!clanIds.includes(clan))throw Error('Clan outside scope');return pollClan(clan);},finalCompetitions,deliverRoles,deliverNicknames,accessTick,
+    async tick({skipAccess=false}={}){if(running)return {state:'already_running'};running=true;try{
+      const before=skipAccess?null:await accessTick({allNicknames:true});
       const membership=[];for(const clan of clanIds){try{membership.push(await pollClan(clan));}catch{membership.push('review');}}
-      const resumedRoles=await deliverRoles(),resumedNicknames=await deliverNicknames();
-      return {membership,competitions:await finalCompetitions(),roles:{attempted:roles.attempted+resumedRoles.attempted},nicknames:{attempted:nicknames.attempted+resumedNicknames.attempted}};
+      const after=skipAccess?null:await accessTick({allNicknames:true});
+      return {membership,competitions:await finalCompetitions(),...(skipAccess?{}:{roles:{attempted:before.roles.attempted+after.roles.attempted},nicknames:{attempted:before.nicknames.attempted+after.nicknames.attempted}})};
     }finally{running=false;}}};
 }
 module.exports={createOperationalWorkers};

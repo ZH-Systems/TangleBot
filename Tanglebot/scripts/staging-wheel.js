@@ -16,9 +16,9 @@ async function main() {
       c.http?.port !== 55891) throw Error('Only explicitly configured disposable local PostgreSQL is supported');
   const db = new PgClient({host:c.db.host,port:c.db.port,database:c.db.database,user:c.db.user,password:c.db.password,ssl:false,connectionTimeoutMillis:3000,query_timeout:10000});
   await db.connect();
-  let server, runtimeServer, client, stopping = false, timer, runtimeTimer, workers, runtime, publication, enrollment, bundle;
+  let server, runtimeServer, client, stopping = false, timer, runtimeTimer, accessPump, workers, runtime, publication, enrollment, bundle;
   const cleanup = async () => {
-    stopping = true; clearTimeout(timer); clearTimeout(runtimeTimer);
+    stopping = true; clearTimeout(timer); clearTimeout(runtimeTimer);accessPump?.stop();
     if (client) client.destroy();
     if (runtimeServer) await new Promise(resolve=>runtimeServer.close(resolve));
     if (server) await new Promise(resolve=>server.close(resolve));
@@ -45,7 +45,7 @@ async function main() {
         }else wom=createFixtureWomProvider(c.runtime.wom.fixtures);
       }
       else throw Error('Explicit WOM mode required');
-      runtime=createStagedRuntime({db,wom});
+      runtime=createStagedRuntime({db,wom,onAccessQueued:options=>accessPump?.poke(options)});
       runtimeServer=await listenStagedRuntimeHttp({runtime,personas:c.runtime.personas,origin:c.runtime.origin},55892);
     }
     if (c.discord?.enabled === true) {
@@ -129,12 +129,17 @@ async function main() {
     if(runtime) {
       const {createOperationalWorkers}=require('../src/utils/stagedOperationalWorkers');
       workers=createOperationalWorkers({db,wom,clanIds:c.runtime.clanIds,roleTransport,roleMode:roleTransport?'isolated-test-guild':'fixture',nicknameSubjects});
+      const {createStagedAccessPump}=require('../src/utils/stagedAccessPump');
+      accessPump=createStagedAccessPump({run:options=>workers.accessTick(options),onError:()=>console.error('Staged Discord access delivery blocked.')});
       async function runtimeTick(){
         if(stopping)return;
-        try{const pending=enrollment?await enrollment.prepareAll():[];await workers.tick();if(enrollment&&pending.length)console.log('Staging enrollment:',await enrollment.notifyAll(pending));if(bundle)await bundle.refreshAll();if(publication)console.log('Staging publications:',await publication.tick());}catch{console.error('Staged operational tick blocked.');}
+        try{const pending=enrollment?await enrollment.prepareAll():[];if(pending.length)await workers.accessTick();if(enrollment&&pending.length)console.log('Staging enrollment:',await enrollment.notifyAll(pending));if(bundle)await bundle.refreshAll();await workers.tick({skipAccess:true});if(publication)console.log('Staging publications:',await publication.tick());}catch{console.error('Staged operational tick blocked.');}
         finally{if(!stopping)runtimeTimer=setTimeout(runtimeTick,60000);}
       }
-      if(c.runtime.workers===true)void runtimeTick();
+      if(c.runtime.workers===true){
+        if(roleTransport){accessPump.start();console.log('Staged Discord access worker: immediate wakeup, 5-second queue poll. WOM sync independent.');}
+        void runtimeTick();
+      }
       console.log('Staged operations API ready at 127.0.0.1:55892.');
     }
     console.log('Local staging wheel API ready at 127.0.0.1:55891. No production dispatcher loaded.');

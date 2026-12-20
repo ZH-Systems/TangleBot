@@ -19,7 +19,7 @@ function checkActor(a) {
       typeof a.displayName!=='string'||a.displayName.trim().length<1||a.displayName.trim().length>80||
       (a.userId!==null&&!validId(a.userId))) denied();
 }
-function createStagedRuntime({db,wom}) {
+function createStagedRuntime({db,wom,onAccessQueued=()=>{}}) {
   if(!db?.query||!wom?.lookup) throw Error('Explicit staging database and read-only WOM transport required');
   const query=(sql,params=[])=>db.query(sql,params);
   async function one(sql,params=[]) { return (await query(sql,params)).rows[0]??null; }
@@ -196,7 +196,11 @@ function createStagedRuntime({db,wom}) {
     'competition.announce':async(a,b)=>{shape(b,{announcementId:id,planId:id,channelId:snowflake});await staff(a,'announcements.manage');if(await call('SELECT EXISTS(SELECT 1 FROM clan_internal.competition_final_plans WHERE id=$1::uuid AND clan_id=$2::uuid) AS value',[b.planId,a.clanId])!==true)denied();return call('SELECT clan_internal.stage_competition_announcement($1::uuid,$2::uuid,$3::uuid,$4::text) AS value',[b.announcementId,b.planId,a.userId,a.discordId,b.channelId]);},
   };
   return {
-    async invoke(actor,action,input){await guard(actor);if(typeof action!=='string'||!Object.hasOwn(acts,action))fail('Unknown action');return acts[action](actor,input);},
+    async invoke(actor,action,input){await guard(actor);if(typeof action!=='string'||!Object.hasOwn(acts,action))fail('Unknown action');const result=await acts[action](actor,input);
+      if(['registration.intake','registration.submitBundle','registration.complete','nickname.select'].includes(action)||(action==='staff.bundleReview'&&input.decision==='approved')){
+       try{onAccessQueued({allNicknames:action==='nickname.select'});}catch{/* Durable queue will be polled even if a wakeup fails. */}
+      }
+      return result;},
   };
 }
 module.exports={createStagedRuntime,checkActor};
